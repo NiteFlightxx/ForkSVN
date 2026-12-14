@@ -17,8 +17,16 @@ fn child(root: &Path, file: &str) -> w::Result<PathBuf> {
 }
 pub(crate) async fn owned(path: &str, file: &str) -> w::Result<PathBuf> {
     let workspace = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let full = child(&workspace, file)?;
     let identity = w::identity(path).await?;
+    owned_in(&workspace, &identity, file).await
+}
+
+pub(crate) async fn owned_in(
+    workspace: &Path,
+    identity: &w::Identity,
+    file: &str,
+) -> w::Result<PathBuf> {
+    let full = child(workspace, file)?;
     let root = fs::canonicalize(&identity.root).map_err(|e| e.to_string())?;
     let relative = full
         .strip_prefix(root)

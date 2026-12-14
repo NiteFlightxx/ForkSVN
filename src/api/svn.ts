@@ -25,7 +25,9 @@ export type SvnWorkspaceAction =
   | { kind: 'mergeinfo'; source: string }
 
 export const svnWorkspaceAction = (path: string, expectedUrl: string, action: SvnWorkspaceAction) =>
-  invoke<string>('svn_workspace_action', { path, expectedUrl, action })
+  invoke<{ output: string; status: WorkspaceStatusPatch | null }>(
+    'svn_workspace_action', { path, expectedUrl, action },
+  )
 
 export async function configureSvnExecutable(executable?: string): Promise<string> {
   return invoke<string>('configure_svn_executable', {

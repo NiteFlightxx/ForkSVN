@@ -1,5 +1,5 @@
 use crate::{file_actions, svn, workflows as w};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs, path::Path};
 
 #[derive(Deserialize)]
@@ -94,6 +94,20 @@ impl Action {
         )
     }
 
+    fn status_targets(&self) -> Vec<String> {
+        match self {
+            Self::Add { target } | Self::Delete { target } | Self::Mkdir { target } => {
+                vec![target.clone()]
+            }
+            Self::Copy { destination, .. } => vec![destination.clone()],
+            Self::Move {
+                target,
+                destination,
+            } => vec![target.clone(), destination.clone()],
+            _ => Vec::new(),
+        }
+    }
+
     fn target(&self) -> Option<&str> {
         match self {
             Self::Info { target }
@@ -185,7 +199,18 @@ async fn remote_destination(
     Ok(destination.into())
 }
 
+#[derive(Serialize)]
+pub(crate) struct ActionResult {
+    pub(crate) output: String,
+    pub(crate) status: Option<svn::StatusPatch>,
+}
+
+#[cfg(test)]
 pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Result<String> {
+    Ok(run_action(path, expected_url, action).await?.output)
+}
+
+async fn run_action(path: &str, expected_url: &str, action: Action) -> w::Result<ActionResult> {
     let identity = w::identity(path).await?;
     let _writer = action
         .writer()
@@ -215,9 +240,36 @@ pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Re
         {
             return Err("Select a child path inside the working copy".into());
         }
-        file_actions::owned(path, target).await?;
+        file_actions::owned_in(&workspace, &identity, target).await?;
     }
 
+    let targets = action.status_targets();
+    let result = execute(path, &workspace, &identity, action).await;
+    if !targets.is_empty() {
+        // A command that returned an error may still have modified SVN state.
+        let _ = svn::invalidate_status(Path::new(&identity.root));
+    }
+    let output = result?;
+    let status = if targets.is_empty() {
+        None
+    } else {
+        match svn::scoped_status_patch(path, expected_url, targets).await {
+            Ok(patch) => Some(patch),
+            Err(error) => {
+                tracing::warn!(%error, "could not verify local SVN action status");
+                None
+            }
+        }
+    };
+    Ok(ActionResult { output, status })
+}
+
+async fn execute(
+    path: &str,
+    workspace: &Path,
+    identity: &w::Identity,
+    action: Action,
+) -> w::Result<String> {
     match action {
         Action::Info { target } => w::run(path, &["info", "--", &w::target(&target)]).await,
         Action::Properties { target } => {
@@ -256,7 +308,7 @@ pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Re
             w::run(path, &["delete", "--keep-local", "--", &w::target(&target)]).await
         }
         Action::Mkdir { target } => {
-            let full = w::safe_child(&workspace, &target)?;
+            let full = w::safe_child(workspace, &target)?;
             existing_parent(&full)?;
             require_absent(&full)?;
             w::run(path, &["mkdir", "--", &target]).await
@@ -269,10 +321,10 @@ pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Re
             ref target,
             ref destination,
         } => {
-            let full = w::safe_child(&workspace, destination)?;
+            let full = w::safe_child(workspace, destination)?;
             existing_parent(&full)?;
             require_absent(&full)?;
-            file_actions::owned(path, destination).await?;
+            file_actions::owned_in(workspace, identity, destination).await?;
             let command = if matches!(action, Action::Copy { .. }) {
                 "copy"
             } else {
@@ -346,9 +398,9 @@ pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Re
                 return Err("Choose an export destination outside the working copy".into());
             }
             if source.contains("://") {
-                same_repository(&identity, &source)?;
+                same_repository(identity, &source)?;
             } else {
-                file_actions::owned(path, &source).await?;
+                file_actions::owned_in(workspace, identity, &source).await?;
             }
             let target = match revision {
                 Some(revision) if source.contains("://") => format!("{source}@{revision}"),
@@ -375,7 +427,7 @@ pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Re
             if !source.is_file() && !source.is_dir() {
                 return Err("Select a file or directory to import".into());
             }
-            let destination = remote_destination(path, &identity, &destination, &message).await?;
+            let destination = remote_destination(path, identity, &destination, &message).await?;
             let source = crate::strip_verbatim_prefix(&source.to_string_lossy());
             // Import publishes the selected data as a repository revision.
             w::run(
@@ -388,7 +440,7 @@ pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Re
             destination,
             message,
         } => {
-            let destination = remote_destination(path, &identity, &destination, &message).await?;
+            let destination = remote_destination(path, identity, &destination, &message).await?;
             w::run(
                 path,
                 &["mkdir", "-m", &message, "--", &w::target(&destination)],
@@ -414,14 +466,14 @@ pub(crate) async fn run(path: &str, expected_url: &str, action: Action) -> w::Re
                 }
             }
             for target in targets {
-                file_actions::owned(path, target).await?;
+                file_actions::owned_in(workspace, identity, target).await?;
             }
             svn::apply_patch(path, &patch, reverse)
                 .await
                 .map_err(|error| error.to_string())
         }
         Action::Mergeinfo { source } => {
-            same_repository(&identity, &source)?;
+            same_repository(identity, &source)?;
             w::run(
                 path,
                 &[
@@ -443,8 +495,8 @@ pub(crate) async fn svn_workspace_action(
     path: String,
     expected_url: String,
     action: Action,
-) -> w::Result<String> {
-    run(&path, &expected_url, action).await
+) -> w::Result<ActionResult> {
+    run_action(&path, &expected_url, action).await
 }
 
 #[tauri::command]

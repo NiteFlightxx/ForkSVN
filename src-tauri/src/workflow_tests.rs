@@ -275,6 +275,109 @@ fn svn_tools_schedule_local_operations_and_respect_working_copy_boundaries() {
 }
 
 #[test]
+fn workspace_actions_refresh_only_affected_paths_and_keep_inherited_mime_rules() {
+    use crate::svn_tools::{svn_workspace_action, Action};
+    let f = Fixture::new();
+    let branch = format!("{}/dev", f.url);
+    let root = f.root();
+    for directory in ["plain", "binary", "unrelated"] {
+        fs::create_dir(root.join(directory)).unwrap();
+        fs::write(root.join(directory).join("base.txt"), "original").unwrap();
+        f.svn(Some(&f.dev), &["add", directory]);
+    }
+    f.svn(
+        Some(&f.dev),
+        &[
+            "propset",
+            "svn:auto-props",
+            "*.modules = svn:mime-type=application/octet-stream",
+            "binary",
+        ],
+    );
+    f.svn(Some(&f.dev), &["commit", "-m", "add fixture directories"]);
+    fs::write(root.join("unrelated/base.txt"), "keep local change").unwrap();
+    fs::write(root.join("plain/manifest.modules@"), "纯中文内容没有英文").unwrap();
+    fs::write(root.join("binary/manifest.modules"), "ASCII content").unwrap();
+
+    runtime().block_on(async {
+        crate::svn::capture_commands(&f.dev);
+        let add = svn_workspace_action(
+            f.dev.clone(),
+            branch.clone(),
+            Action::Add {
+                target: "plain/manifest.modules@".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let commands = crate::svn::take_commands(&f.dev);
+        let patch = add.status.unwrap();
+        assert_eq!(patch.subtrees, ["plain/manifest.modules@"]);
+        assert_eq!(patch.entries.len(), 1);
+        assert_eq!(patch.entries[0].path, "plain/manifest.modules@");
+        assert_eq!(patch.entries[0].status_code, "added");
+        assert!(commands
+            .iter()
+            .filter(|args| args[0] == "status")
+            .all(|args| args.last().unwrap() == "plain/manifest.modules@@"));
+        assert!(
+            commands.iter().any(|args| {
+                args.starts_with(&["propget".into(), "svn:auto-props".into()])
+                    && args.last().unwrap().ends_with("plain/manifest.modules@@")
+                    && !args.iter().any(|arg| arg == "--recursive")
+            }),
+            "{commands:?}"
+        );
+        assert!(!f
+            .svn(
+                Some(&f.dev),
+                &["proplist", "-v", "plain/manifest.modules@@"]
+            )
+            .contains("application/octet-stream"));
+
+        svn_workspace_action(
+            f.dev.clone(),
+            branch.clone(),
+            Action::Add {
+                target: "binary/manifest.modules".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(f
+            .svn(Some(&f.dev), &["proplist", "-v", "binary/manifest.modules"])
+            .contains("application/octet-stream"));
+        assert_eq!(
+            fs::read(root.join("unrelated/base.txt")).unwrap(),
+            b"keep local change"
+        );
+
+        let moved = svn_workspace_action(
+            f.dev.clone(),
+            branch,
+            Action::Move {
+                target: "unrelated".into(),
+                destination: "moved".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .status
+        .unwrap();
+        assert_eq!(moved.subtrees, ["unrelated", "moved"]);
+        assert!(moved.entries.iter().any(|e| e.path == "moved" && e.history));
+        assert!(moved
+            .entries
+            .iter()
+            .any(|e| e.path == "unrelated/base.txt" && e.status_code == "deleted"));
+        assert_eq!(
+            fs::read(root.join("moved/base.txt")).unwrap(),
+            b"keep local change"
+        );
+    });
+}
+
+#[test]
 fn svn_tools_browser_transfer_and_patch_in_a_local_repository() {
     use crate::svn_tools::{run, Action};
     let f = Fixture::new();

@@ -66,7 +66,7 @@ function treeHarness(options = {}) {
     vm.runInNewContext(
       compile(
         source +
-          '\nexports.actions = { rows, selectedRows, selectedTargets, selectNode, openContext, doubleClick, navigate, toggleFolder };'
+          '\nexports.actions = { rows, selectedRows, selectedTargets, selectNode, openContext, doubleClick, navigate, toggleFolder, rowActionLabel, runRowAction };'
       ),
       context
     )
@@ -81,6 +81,24 @@ function treeHarness(options = {}) {
     stop: () => scope.stop(),
   }
 }
+test('row action adds only explicitly unversioned items and stages versioned folders and files', () => {
+  const h = treeHarness({
+    entries: [entry('Config/Default.ini'), { ...entry('Config/New.txt'), status_code: 'unversioned' },
+      { ...entry('New Folder'), status_code: 'unversioned' }],
+    selectable: ['Config/Default.ini', 'Config/New.txt', 'New Folder'],
+  })
+  assert.equal(h.rowActionLabel(h.node('Config/New.txt')), 'svnTools.add')
+  assert.equal(h.rowActionLabel(h.node('New Folder')), 'svnTools.add')
+  assert.equal(h.rowActionLabel(h.node('Config')), 'changes.stage')
+  assert.equal(h.rowActionLabel(h.node('Config/Default.ini')), 'changes.stage')
+  h.runRowAction(h.node('Config/New.txt'))
+  h.runRowAction(h.node('New Folder'))
+  assert.deepEqual(h.calls.filter(([event]) => event === 'add-to-version-control'),
+    [['add-to-version-control', 'Config/New.txt'], ['add-to-version-control', 'New Folder']])
+  assert.equal(h.calls.some(([event]) => event === 'toggle-selection'), false)
+  h.stop()
+})
+
 test('single click selects a folder without expanding or staging and file click opens only its diff', () => {
   const h = treeHarness()
   const before = h.rows.value.length

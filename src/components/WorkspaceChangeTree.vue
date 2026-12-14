@@ -128,16 +128,11 @@
             <button
               v-if="selectableTargets(row.node).length"
               :disabled="disabled"
-              :title="$t(staged ? 'changes.unstage' : 'changes.stage')"
-              :aria-label="$t(staged ? 'changes.unstage' : 'changes.stage')"
-              @click.stop="
-                () => {
-                  selectNode(row.node)
-                  toggleSelected()
-                }
-              "
+              :title="$t(rowActionLabel(row.node))"
+              :aria-label="$t(rowActionLabel(row.node))"
+              @click.stop="runRowAction(row.node)"
             >
-              <el-icon><Minus v-if="staged" /><Plus v-else /></el-icon>
+              <el-icon><Minus v-if="staged" /><Plus v-else-if="canAddNode(row.node)" /><ArrowDownToLine v-else /></el-icon>
             </button>
             <button
               :disabled="disabled || actionPending || !row.node.targets.length"
@@ -202,6 +197,7 @@ const emit = defineEmits<{
   'copy-paths': [paths: string[], absolute: boolean]
   'discard-targets': [paths: string[]]
   'toggle-selection': [paths: string[]]
+  'add-to-version-control': [path: string]
   resolve: [paths: string[]]
 }>()
 const { t } = useI18n()
@@ -225,6 +221,10 @@ const rows = computed(() => flattenChangeTree(tree.value, collapsed.value))
 const allowed = computed(() => new Set(props.selectable))
 const selectableTargets = (node: ChangeNode) =>
   node.targets.filter((path) => allowed.value.has(path))
+const canAddNode = (node: ChangeNode) =>
+  !props.staged && node.entry?.status_code === 'unversioned' && allowed.value.has(node.entry.path)
+const rowActionLabel = (node: ChangeNode) =>
+  props.staged ? 'changes.unstage' : canAddNode(node) ? 'svnTools.add' : 'changes.stage'
 const batchTargets = computed(() =>
   props.entries.filter((entry) => allowed.value.has(entry.path)).map((entry) => entry.path)
 )
@@ -375,6 +375,16 @@ function openContext(event: MouseEvent, node: ChangeNode) {
     targets: [...selectedTargets.value],
     count: selectedRows.value.length,
   })
+}
+function runRowAction(node: ChangeNode) {
+  if (props.disabled || props.actionPending || props.conflictMode) return
+  if (!selectableTargets(node).length) return
+  if (node.entry && canAddNode(node)) {
+    emit('add-to-version-control', node.entry.path)
+    return
+  }
+  selectNode(node)
+  toggleSelected()
 }
 function doubleClick(node: ChangeNode) {
   if ((props.conflictMode || nodeIsConflict(node)) && node.entry && !node.children.length) {

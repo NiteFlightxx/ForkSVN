@@ -536,9 +536,25 @@ pub(super) async fn status_scan(
     path: &str,
     include_ignored: bool,
 ) -> Result<(Vec<SvnStatus>, Vec<String>), SvnError> {
+    scan_status_targets(path, include_ignored, &[]).await
+}
+
+async fn scan_status_targets(
+    path: &str,
+    include_ignored: bool,
+    targets: &[String],
+) -> Result<(Vec<SvnStatus>, Vec<String>), SvnError> {
     let mut args = vec!["status", "--xml"];
     if include_ignored {
         args.push("--no-ignore");
+    }
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|target| crate::workflows::target(target))
+        .collect();
+    if !targets.is_empty() {
+        args.push("--");
+        args.extend(targets.iter().map(String::as_str));
     }
     let output = execute_svn(&args, Some(path)).await?;
     let mut entries = parse_status_xml(&output)?;
@@ -571,6 +587,41 @@ pub(super) async fn status_scan(
         }
     }
     Ok((changed.into_values().collect(), ignored))
+}
+
+/// A structural local action can change descendants of its source or
+/// destination. Match the full scan's status semantics for those paths.
+pub(crate) async fn scoped_status_patch(
+    workspace: &str,
+    expected_url: &str,
+    subtrees: Vec<String>,
+) -> Result<super::StatusPatch, SvnError> {
+    let (entries, _) = scan_status_targets(workspace, false, &subtrees).await?;
+    if info(workspace).await?.url != expected_url
+        || entries.iter().any(|entry| {
+            !subtrees.iter().any(|target| {
+                entry.path == *target
+                    || entry
+                        .path
+                        .strip_prefix(target)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+            })
+        })
+    {
+        return Err(SvnError::CommandFailed(
+            "Scoped status does not match the working copy".into(),
+        ));
+    }
+    Ok(super::StatusPatch {
+        workspace: workspace.into(),
+        expected_url: expected_url.into(),
+        paths: Vec::new(),
+        subtrees,
+        entries: entries
+            .into_iter()
+            .filter(|entry| entry.status_code != "ignored")
+            .collect(),
+    })
 }
 
 /// Query only exact paths. The filesystem event queue chooses these
@@ -1248,7 +1299,7 @@ fn is_conservative_utf8_text(bytes: &[u8]) -> bool {
 
 /// Auto-props can set the same value on purpose, and SVN does not record which
 /// source set it. Keep every value if a rule could have set it, or if unsure.
-async fn auto_props_may_set_binary(workspace: &str) -> bool {
+async fn auto_props_may_set_binary(workspace: &str, targets: &[String]) -> bool {
     const BINARY: &str = "application/octet-stream";
     let configured = super::status_snapshot::configuration_directories()
         .into_iter()
@@ -1261,19 +1312,17 @@ async fn auto_props_may_set_binary(workspace: &str) -> bool {
     if configured {
         return true;
     }
-    let args = [
+    let mut args = vec![
         "propget",
         "svn:auto-props",
         "--xml",
         "--show-inherited-props",
-        "--recursive",
         "--",
-        ".",
     ];
+    args.extend(targets.iter().map(String::as_str));
     match execute_svn(&args, Some(workspace)).await {
         Ok(output) => output.to_ascii_lowercase().contains(BINARY),
-        // Without any matching property, SVN warns and exits with an error.
-        Err(error) => !error.to_string().contains("W200017"),
+        Err(_) => true,
     }
 }
 
@@ -1281,7 +1330,11 @@ async fn auto_props_may_set_binary(workspace: &str) -> bool {
 /// schedules are candidates; earlier additions may have a deliberate type.
 async fn unversioned_targets(workspace: &str, targets: &[String]) -> Result<Vec<String>, SvnError> {
     let mut args = vec!["status".to_string(), "--xml".to_string(), "--".to_string()];
-    args.extend(targets.iter().map(|target| normalize_diff_target(target)));
+    args.extend(
+        targets
+            .iter()
+            .map(|target| crate::workflows::target(target)),
+    );
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = execute_svn(&refs, Some(workspace)).await?;
     Ok(parse_status_xml(&output)?
@@ -1302,7 +1355,11 @@ async fn clear_autodetected_binary_mime(
         .iter()
         .map(|arg| arg.to_string())
         .collect();
-    args.extend(targets.iter().map(|target| normalize_diff_target(target)));
+    args.extend(
+        targets
+            .iter()
+            .map(|target| crate::workflows::target(target)),
+    );
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = match execute_svn(&refs, Some(workspace)).await {
         Ok(output) => output,
@@ -1319,13 +1376,14 @@ async fn clear_autodetected_binary_mime(
                 && fs::metadata(&full).is_ok_and(|meta| meta.len() <= FALSE_BINARY_READ_LIMIT)
                 && fs::read(&full).is_ok_and(|bytes| is_conservative_utf8_text(&bytes))
         })
-        .map(|(path, _)| normalize_diff_target(&path))
+        .map(|(path, _)| crate::workflows::target(&path))
         .collect();
-    // This walks the whole working copy, so only ask once there is something to clear.
-    if text_files.is_empty() || auto_props_may_set_binary(workspace).await {
-        return Ok(());
-    }
     for group in text_files.chunks(64) {
+        // Ask about properties inherited by the candidate files only.
+        // Keep deliberate MIME values, including rules set above this checkout.
+        if auto_props_may_set_binary(workspace, group).await {
+            continue;
+        }
         let mut args = vec![
             "propdel".to_string(),
             "svn:mime-type".to_string(),
@@ -1343,7 +1401,7 @@ pub async fn add(path: &str, files: &[String]) -> Result<String, SvnError> {
     let mut args: Vec<String> = vec!["add".to_string()];
     let targets: Vec<String> = files
         .iter()
-        .map(|file| normalize_diff_target(file))
+        .map(|file| crate::workflows::target(file))
         .collect();
     append_targets(&mut args, &targets);
     let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();

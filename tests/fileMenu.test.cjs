@@ -42,7 +42,7 @@ function harness(options = {}) {
       cancelWorkspaceDiscard: async () => {},
       ignoreWorkspaceItem: async (...args) => calls.push(['ignore', ...args]),
       exportWorkspacePatch: async (...args) => calls.push(['patch', ...args]),
-      svnWorkspaceAction: options.svnAction || (async (...args) => { calls.push(['svn', ...args]); return '  SVN output  ' }),
+      svnWorkspaceAction: options.svnAction || (async (...args) => { calls.push(['svn', ...args]); return { output: '  SVN output  ', status: null } }),
     },
     '@tauri-apps/plugin-dialog': { save: options.save || (async () => '/export/file.patch') },
     'element-plus/es/components/message/index': { ElMessage: { error: message => messages.push(message), success() {} } },
@@ -57,7 +57,7 @@ function harness(options = {}) {
   const source = fs.readFileSync('src/views/WorkspaceView.vue', 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   const context = { exports: {}, require: name => { assert.ok(name in mocks, name); return mocks[name] } }
   const scope = vue.effectScope()
-  scope.run(() => vm.runInNewContext(compile(source + '\nexports.state = { openFileContextMenu, runContextAction, fileTool, canApplyFileTool, executeFileTool, fileContextMenu, contextItems, actionBlockReason, pendingFileAction, fileActionPhase, fileQuery, filteredFiles, stagedFiles, unstagedFiles, unstagedTotal, hiddenUnstagedBinariesCount, discardTargets, handleChangeSelection, selectedFile, activePanel, conflictRequest };'), context))
+  scope.run(() => vm.runInNewContext(compile(source + '\nexports.state = { openFileContextMenu, runContextAction, addUnversionedPath, fileTool, canApplyFileTool, executeFileTool, fileContextMenu, contextItems, actionBlockReason, pendingFileAction, fileActionPhase, fileQuery, filteredFiles, stagedFiles, unstagedFiles, unstagedTotal, hiddenUnstagedBinariesCount, discardTargets, handleChangeSelection, selectedFile, activePanel, conflictRequest };'), context))
   const folder = tree.buildChangeTree(files)[0].children.find(node => node.path === 'Content')
   return { ...context.exports.state, calls, messages, details, workspace, staging, route, settings, folder, file: folder.children[0], stop: () => scope.stop() }
 }
@@ -380,6 +380,23 @@ test('read-only context actions show the result in place and allow a stale statu
   assert.equal(h.fileTool.value.output, 'SVN output')
   assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
     ['svn', '/wc', 'file:///repo/dev', { kind: 'properties', target: 'Content/A.txt' }],
+  ])
+  h.stop()
+})
+
+test('the row plus adds only a fresh unversioned path to SVN without staging or opening a dialog', async () => {
+  const h = harness()
+  h.workspace.rawStatusList = [entry('New Folder', 'unversioned'), entry('Existing.txt')]
+  await h.addUnversionedPath('Existing.txt')
+  h.workspace.statusIsStale = true
+  await h.addUnversionedPath('New Folder')
+  assert.deepEqual(h.calls, [])
+  h.workspace.statusIsStale = false
+  await h.addUnversionedPath('New Folder')
+  assert.equal(h.fileTool.value, null)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
+    ['svn', '/wc', 'file:///repo/dev', { kind: 'add', target: 'New Folder' }],
+    ['refresh'],
   ])
   h.stop()
 })

@@ -198,6 +198,7 @@
               @context="openFileContextMenu"
               @discard-targets="discardTargets"
               @toggle-selection="staging.stage"
+              @add-to-version-control="addUnversionedPath"
               @resolve="(paths) => openConflictDialog(paths, false, 'working')"
             />
             <PanelSplitter
@@ -817,7 +818,7 @@ const contextItems = computed<FileMenuItem[]>(() => {
     },
     {
       id: 'stage',
-      icon: fileContextMenu.staged ? 'Minus' : 'Plus',
+      icon: fileContextMenu.staged ? 'Minus' : 'ArrowDownToLine',
       label: t(
         fileContextMenu.multiple
           ? fileContextMenu.staged
@@ -1299,11 +1300,11 @@ async function executeFileTool(request: FileToolRequest) {
       await flow.perform(title, run, false)
       if (isCurrentFileTool(request)) ElMessage.success(t('common.success'))
     } else if (request.readOnly) {
-      const output = await run()
+      const { output } = await run()
       if (isCurrentFileTool(request)) request.output = output.trim() || t('svnTools.noOutput')
     } else {
       const refresh = !['lock', 'unlock', 'changelist', 'removeChangelist'].includes(action.kind)
-      await flow.perform(title, run, true, refresh)
+      await flow.perform(title, run, true, refresh, result => result.status)
       if (isCurrentFileTool(request)) {
         if (fileTool.value === request) fileTool.value = null
         ElMessage.success(t('common.success'))
@@ -1319,7 +1320,11 @@ async function executeFileTool(request: FileToolRequest) {
   }
 }
 
-async function startFileTool(kind: FileToolKind, context: typeof fileContextMenu) {
+async function startFileTool(
+  kind: FileToolKind,
+  context: Pick<typeof fileContextMenu, 'path' | 'workspace' | 'branch' | 'key' | 'details'>,
+  addImmediately = false,
+) {
   const target = normalizePath(context.path)
   const request: FileToolRequest = reactive({
     kind,
@@ -1350,12 +1355,23 @@ async function startFileTool(kind: FileToolKind, context: typeof fileContextMenu
     await executeFileTool(request)
     return
   }
-  if ((kind === 'add' && !request.directory) || kind === 'removeChangelist') {
+  if ((kind === 'add' && (addImmediately || !request.directory)) || kind === 'removeChangelist') {
     await executeFileTool(request)
     return
   }
   fileTool.value = request
   if (request.readOnly) await executeFileTool(request)
+}
+
+async function addUnversionedPath(path: string) {
+  const workspace = workspaceStore.currentPath
+  const branch = workspaceStore.svnInfo?.url
+  if (!workspace || !branch || conflictsMode.value || !staging.ready || flow.busy ||
+      pendingFileAction.value !== null || workspaceStore.statusIsStale) return
+  const entry = workspaceStore.rawStatusList?.find((item) => item.path === path)
+  if (entry?.status_code !== 'unversioned' || entry.prop_status === 'conflicted') return
+
+  await startFileTool('add', { path, workspace, branch, key: staging.key, details: null }, true)
 }
 
 const runContextAction = async (action: string) => {

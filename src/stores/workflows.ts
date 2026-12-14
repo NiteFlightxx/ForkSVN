@@ -14,6 +14,7 @@ import {
 } from '@/api/workflows'
 import { useWorkspaceStore } from './workspace'
 import { useWorkspace } from '@/composables/useWorkspace'
+import type { WorkspaceStatusPatch } from '@/api/svn'
 import {
   branchKey,
   branchName as nameFromUrl,
@@ -261,7 +262,8 @@ export const useWorkflowStore = defineStore('workflows', () => {
     name: string,
     operation: () => Promise<T>,
     mutation = true,
-    refreshLocal = true
+    refreshLocal = true,
+    statusPatch?: (result: T) => WorkspaceStatusPatch | null
   ): Promise<T> {
     if (busy.value) throw new Error('Another operation is running')
     const id = ++operationId
@@ -274,9 +276,12 @@ export const useWorkflowStore = defineStore('workflows', () => {
     const path = workspace.currentPath
     operationWorkspace.value = path || ''
     const startingEpoch = workspace.epoch
+    const startingUrl = workspace.svnInfo?.url
+    let patch: WorkspaceStatusPatch | null = null
     let finalPhase: OperationResultPhase = 'completed'
     try {
       const result = await operation()
+      patch = statusPatch?.(result) ?? null
       const operationResult =
         result && typeof result === 'object'
           ? (result as {
@@ -321,7 +326,13 @@ export const useWorkflowStore = defineStore('workflows', () => {
         if (mutation && refreshLocal && workspace.currentPath === path) {
           phase.value = 'refreshing'
           try {
-            refreshWarning.value = (await useWorkspace().refreshStatusAfterMutation()) === false
+            const local = useWorkspace()
+            const canApplyPatch = patch && !workspace.statusIsStale && !workspace.isLoading
+              && workspace.epoch === startingEpoch && workspace.svnInfo?.url === startingUrl
+            const refreshed = canApplyPatch && await local.applyStatusPatch(patch)
+            if (workspace.currentPath === path && (!statusPatch || workspace.svnInfo?.url === startingUrl)) {
+              refreshWarning.value = !refreshed && !(await local.refreshStatusAfterMutation())
+            }
           } catch {
             refreshWarning.value = true
           }
@@ -336,7 +347,7 @@ export const useWorkflowStore = defineStore('workflows', () => {
       }
       // A real local refresh advances epoch and its watcher refreshes metadata.
       // Keep a fallback for refresh failures that did not advance the epoch.
-      if (mutation && refreshLocal && workspace.currentPath === path && workspace.epoch === startingEpoch) void refresh()
+      if (mutation && refreshLocal && workspace.currentPath === path && workspace.epoch === startingEpoch && !patch) void refresh()
     }
   }
   watch(

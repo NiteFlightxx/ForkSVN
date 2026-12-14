@@ -305,14 +305,14 @@ async function execute() {
     if (request !== generation || flow.busy) return
     const run = () => svnWorkspaceAction(path, url, action)
     const refreshLocal = !remote && !['lock', 'unlock', 'changelist', 'removeChangelist'].includes(action.kind)
-    const result = readOnly ? await run() : await flow.perform(title, run, true, refreshLocal)
+    const result = readOnly ? await run() : await flow.perform(title, run, true, refreshLocal, result => result.status)
     if (remote) {
       invalidateAllHistorySnapshots()
       if (workspace.currentPath === path) workspace.advanceHistoryEpoch()
     }
     if (request !== generation) return
     if (remote) listed.value = false
-    output.value = result.trim() || t(readOnly ? 'svnTools.noOutput' : 'common.success')
+    output.value = result.output.trim() || t(readOnly ? 'svnTools.noOutput' : 'common.success')
   } catch (problem) {
     if (request === generation && problem !== 'cancel' && problem !== 'close') error.value = String(problem)
   } finally {
