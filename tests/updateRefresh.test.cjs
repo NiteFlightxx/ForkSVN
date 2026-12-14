@@ -33,6 +33,7 @@ function harness() {
     },
     'vue-router': { useRouter: () => ({}) },
     'vue-i18n': { useI18n: () => ({ t: key => key, locale: vue.ref('en-US') }) },
+    '@/utils/successSweep': { presentSuccessSweep: async (_origin, _from, announce) => announce() },
     'element-plus/es/components/message/index': { ElMessage: {
       success() { calls.push('toast:success') },
       warning() { calls.push('toast:warning') },

@@ -246,32 +246,6 @@ html .source-shell .status-path {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.route-content .workspace-view .changes-filterbar {
-  height: 34px;
-  min-height: 34px;
-  padding: 4px 6px;
-  gap: 4px;
-}
-.route-content .changes-filterbar select {
-  width: 62px;
-  flex-shrink: 0;
-  font-size: var(--app-font-size-xs);
-  max-width: 72px;
-  height: 26px;
-  padding-inline: 4px;
-  border-radius: var(--workbench-control-radius);
-  background: var(--workbench-glass-control);
-  box-shadow: var(--workbench-glass-rim);
-}
-.route-content .changes-filterbar .changes-status {
-  width: 86px;
-  max-width: 30%;
-  padding-inline: 2px;
-}
-.route-content .changes-filterbar button[aria-pressed='true'] {
-  color: var(--md-sys-color-primary);
-  background: var(--md-sys-color-primary-container);
-}
 .route-content .workspace-view .right-panel {
   grid-template-rows: 30px minmax(100px, 1fr) 4px minmax(140px, var(--composer-height));
 }
@@ -413,9 +387,6 @@ html .source-shell .activity-trigger {
 @media (max-width: 850px) {
   .route-content .workspace-view .workspace-layout {
     grid-template-columns: clamp(220px, var(--changes-width), 46%) 4px minmax(0, 1fr);
-  }
-  .route-content .changes-filterbar select {
-    width: 54px;
   }
   .source-shell .language-switcher-button {
     padding: 4px;

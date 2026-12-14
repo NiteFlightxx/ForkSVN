@@ -1,3 +1,4 @@
+import { conflictRuleSettingsLocales } from './conflictRuleSettings'
 import { conflictActionLocales } from './conflictActions'
 import { appFlowLocales } from './appFlow'
 import { updateProgressLocales } from './updateProgress'
@@ -74,6 +75,7 @@ const i18n = createI18n({
   fallbackLocale: 'en-US',
   messages: {
     'zh-CN': {
+      conflictRules: conflictRuleSettingsLocales['zh-CN'],
       appFlow: appFlowLocales['zh-CN'],
       experience: experienceLocales['zh-CN'],
       branchUI: branchUiLocales['zh-CN'],
@@ -94,6 +96,7 @@ const i18n = createI18n({
       svnTools: svnToolsLocales['zh-CN'],
     },
     'zh-TW': {
+      conflictRules: conflictRuleSettingsLocales['zh-TW'],
       experience: experienceLocales['zh-TW'],
       branchUI: branchUiLocales['zh-TW'],
       conflictDialog: conflictDialogLocales['zh-TW'],
@@ -113,6 +116,7 @@ const i18n = createI18n({
       svnTools: svnToolsLocales['zh-TW'],
     },
     'ja-JP': {
+      conflictRules: conflictRuleSettingsLocales['ja-JP'],
       experience: experienceLocales['ja-JP'],
       branchUI: branchUiLocales['ja-JP'],
       conflictDialog: conflictDialogLocales['ja-JP'],
@@ -132,6 +136,7 @@ const i18n = createI18n({
       svnTools: svnToolsLocales['ja-JP'],
     },
     'ko-KR': {
+      conflictRules: conflictRuleSettingsLocales['ko-KR'],
       experience: experienceLocales['ko-KR'],
       branchUI: branchUiLocales['ko-KR'],
       conflictDialog: conflictDialogLocales['ko-KR'],
@@ -151,6 +156,7 @@ const i18n = createI18n({
       svnTools: svnToolsLocales['ko-KR'],
     },
     'en-US': {
+      conflictRules: conflictRuleSettingsLocales['en-US'],
       appFlow: appFlowLocales['en-US'],
       experience: experienceLocales['en-US'],
       branchUI: branchUiLocales['en-US'],

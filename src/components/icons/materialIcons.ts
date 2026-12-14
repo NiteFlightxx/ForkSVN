@@ -63,6 +63,7 @@ export const Edit = icon('Edit', 'm15 4 5 5M4 15 15 4l5 5L9 20H4z')
 export const Tag = icon('Tag', 'M3 3h7l11 11-7 7L3 10zM7 7h.01')
 export const Folder = icon('Folder', 'M3 6V4h7l2 3h9v13H3z')
 export const FolderOpened = icon('FolderOpened', 'M3 10V5h7l2 3h8v3M3 20l3-9h16l-3 9z')
+export const Filter = icon('Filter', 'M4 5h16l-6 7v6l-4 2v-8z')
 export const GitBranch = icon(
   'GitBranch',
   'M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4M6 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4M6 7v10m12-10v2a4 4 0 0 1-4 4h-4a4 4 0 0 0-4 4'

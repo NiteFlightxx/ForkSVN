@@ -89,7 +89,9 @@ function commitHarness(options={}) {
 }
 test('submission failure keeps selection and the complete message available for retry',async()=>{
   const h=commitHarness({commit:async()=>{throw new Error('offline')}})
-  await h.submit()
+  let presented = false
+  await h.submit(async () => { presented = true })
+  assert.equal(presented, false)
   assert.match(h.error.value,/offline/)
   assert.equal(h.draft.message,'Summary\n\nDetails')
   assert.deepEqual(Array.from(h.staging.paths),['a.txt'])
@@ -98,7 +100,9 @@ test('submission failure keeps selection and the complete message available for 
 test('new files are added and re-reviewed before a separate explicit submission',async()=>{
   const h=commitHarness({entries:[{path:'new.txt',status_code:'unversioned',prop_status:'none'}]})
   assert.equal(h.needsAdd.value,true)
-  await h.submit()
+  let presented = false
+  await h.submit(async () => { presented = true })
+  assert.equal(presented, false)
   assert.equal(h.calls.filter(call=>call[0]==='add').length,1)
   assert.equal(h.calls.filter(call=>call[0]==='commit').length,1)
   assert.equal(h.draft.message,'Summary\n\nDetails')
@@ -109,6 +113,26 @@ test('new files are added and re-reviewed before a separate explicit submission'
   assert.equal(h.draft.message,'')
   assert.deepEqual(Array.from(h.staging.paths),[])
 })
+test('a completed commit presents success once after updating the staged paths and draft', async () => {
+  const h = commitHarness()
+  let stateAtPresentation
+  await h.submit(async announce => {
+    stateAtPresentation = { staged: [...h.staging.paths], message: h.draft.message }
+    announce()
+    announce()
+  })
+  assert.deepEqual(stateAtPresentation, { staged: [], message: '' })
+  assert.deepEqual(h.calls.filter(([type]) => type === 'success'), [['success', 'experience.commitSuccess']])
+})
+
+test('a presentation failure keeps the normal success notification', async () => {
+  const h = commitHarness()
+  await h.submit(async () => { throw new Error('Animation unavailable') })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.error.value, '')
+  assert.deepEqual(h.calls.filter(([type]) => type === 'success'), [['success', 'experience.commitSuccess']])
+})
+
 test('direct submission requires fresh staged paths and a nonblank message',async()=>{
   const h=commitHarness()
   h.staging.ready=false

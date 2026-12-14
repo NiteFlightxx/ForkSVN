@@ -240,9 +240,9 @@ test('toolbar cleanup follows Update and runs only for the active idle working c
   const buttons = Array.from(toolbar.matchAll(/<button\b[^>]*>/g), match => match[0])
   const update = buttons.findIndex(button => button.includes("@click=\"updateWorkspace()\""))
   assert.notEqual(update, -1)
-  assert.match(buttons[update + 1], /appFlow.updateOptions/)
-  assert.match(buttons[update + 2], /@click="handleShellCommand\('cleanup'\)"/)
-  assert.match(buttons[update + 3], /appFlow.cleanupOptions/)
+  assert.match(buttons[update + 1], /@click="handleShellCommand\('cleanup'\)"/)
+  assert.match(buttons[update + 2], /appFlow.cleanupOptions/)
+  assert.doesNotMatch(toolbar, /appFlow\.updateOptions|update-revision|update-paths/)
   const h = shellHarness()
   h.workflow.busy = true
   await h.handleShellCommand('cleanup')

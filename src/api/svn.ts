@@ -55,9 +55,6 @@ export async function svnUpdate(path: string, revision?: number, expectedUrl?: s
   return invoke<CommandResult>('svn_update', { path, revision, expectedUrl, policy })
 }
 
-export const svnUpdateSelection = (path: string, targets: string[], expectedUrl: string, policy?: SvnUpdatePolicy) =>
-  invoke<CommandResult>('svn_update_selection', { path, targets, expectedUrl, policy })
-
 export async function svnCommit(
   path: string,
   message: string,

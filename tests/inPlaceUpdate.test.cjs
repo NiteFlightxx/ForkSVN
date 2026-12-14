@@ -40,6 +40,7 @@ function harness() {
       })
     } }) },
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
+    '@/utils/successSweep': { presentSuccessSweep: async (_origin, _from, announce) => announce() },
     'element-plus/es/components/message/index': { ElMessage: {
       success: message => messages.push(['success', message]),
       warning: message => messages.push(['warning', message]),

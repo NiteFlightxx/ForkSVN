@@ -139,14 +139,8 @@
             <span class="form-item-hint">{{ $t('settings.updateConflictRulesHint') }}</span>
           </el-form-item>
 
-          <el-form-item :label="$t('settings.ruleFile')" class="form-item">
-            <div class="rule-file-controls">
-              <el-switch v-model="useWorkspaceConflictRules" :disabled="!workspaceStore.currentPath"
-                :aria-label="$t('settings.ruleFile')" />
-              <el-button :disabled="!workspaceStore.currentPath || creatingRuleFile"
-                @click="showConflictRuleFile">{{ $t('settings.openRuleFile') }}</el-button>
-            </div>
-            <span class="form-item-hint">{{ $t('settings.ruleFileHint') }}</span>
+          <el-form-item :label="$t('conflictRules.title')" class="form-item">
+            <ConflictRuleEditor :workspace="workspaceStore.currentPath" />
           </el-form-item>
 
           <el-form-item :label="$t('settings.hideUnstagedBinaries')" class="form-item">
@@ -180,18 +174,18 @@
         </div>
       </section>
     </div>
-    <p v-if="activeTab !== 'about'" class="preferences-hint">{{ $t('settings.appliedImmediately') }}</p>
+    <p v-if="activeTab !== 'about' && activeTab !== 'svn'" class="preferences-hint">{{ $t('settings.appliedImmediately') }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
 import ToolSettings from '@/components/ToolSettings.vue'
+import ConflictRuleEditor from '@/components/ConflictRuleEditor.vue'
 import { computed, onMounted, ref, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { createConflictRules } from '@/api/workflows'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { configureSvnExecutable, revealWorkspaceFile } from '@/api/svn'
+import { configureSvnExecutable } from '@/api/svn'
 import { useLocale } from '@/composables/useLocale'
 import { appearancePalettes, useSettings } from '@/composables/useSettings'
 import { useWorkspace } from '@/composables/useWorkspace'
@@ -223,29 +217,6 @@ function handleTabKeydown(event: KeyboardEvent, index: number) {
 const { setLocale } = useLocale()
 const { settings } = useSettings()
 const workspaceStore = useWorkspaceStore()
-const useWorkspaceConflictRules = computed({
-  get: () => !!workspaceStore.currentPath && settings.conflictRuleWorkspaces.includes(workspaceStore.currentPath),
-  set: (enabled: boolean) => {
-    const path = workspaceStore.currentPath
-    if (!path) return
-    const workspaces = settings.conflictRuleWorkspaces.filter(workspace => workspace !== path)
-    settings.conflictRuleWorkspaces = enabled ? [...workspaces, path] : workspaces
-  },
-})
-const creatingRuleFile = ref(false)
-async function showConflictRuleFile() {
-  const path = workspaceStore.currentPath
-  if (!path) return
-  creatingRuleFile.value = true
-  try {
-    const { directory, file } = await createConflictRules(path)
-    await revealWorkspaceFile(directory, file)
-  } catch (error) {
-    ElMessage.error(String(error))
-  } finally {
-    creatingRuleFile.value = false
-  }
-}
 const { refreshStatusAfterMutation } = useWorkspace()
 const checkingDownload = ref(false)
 async function startUpdateDownload() {
@@ -384,12 +355,6 @@ onMounted(() => {
 }
 .update-conflict-options :deep(.el-checkbox__label) {
   white-space: normal;
-}
-.rule-file-controls {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
 }
 .theme-group {
   display: flex;

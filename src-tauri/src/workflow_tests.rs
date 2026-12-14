@@ -13,48 +13,62 @@ pub(crate) struct Fixture {
 }
 
 #[test]
-fn application_scoped_update_and_sparse_checkout_respect_targets() {
+fn application_update_preserves_revision_selection_and_sparse_checkout() {
     let f = Fixture::new();
     let url = format!("{}/dev", f.url);
     let named = "Update @ sample.txt";
     let target = w::target(named);
-    fs::write(f.root().join(named), "first selected").unwrap();
+    fs::write(f.root().join(named), "first revision").unwrap();
     f.svn(Some(&f.dev), &["add", "--", &target]);
-    f.svn(Some(&f.dev), &["commit", "-m", "add scoped update fixture"]);
+    f.svn(Some(&f.dev), &["commit", "-m", "add revision fixture"]);
     f.svn(Some(&f.dev), &["update"]);
-    let observer = f.temp.join("scoped-update").to_string_lossy().into_owned();
+    let pinned = f
+        .svn(Some(&f.dev), &["info", "--show-item", "revision", "."])
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    let observer = f
+        .temp
+        .join("update-observer")
+        .to_string_lossy()
+        .into_owned();
     f.svn(None, &["checkout", &url, &observer]);
     f.svn(
         Some(&f.dev),
         &["propset", "svn:externals", "^/publish External", "."],
     );
-    fs::write(f.root().join(named), "second selected").unwrap();
-    fs::write(f.root().join("text.txt"), "second unselected").unwrap();
+    fs::write(f.root().join(named), "second revision").unwrap();
+    fs::write(f.root().join("text.txt"), "latest text").unwrap();
     f.svn(Some(&f.dev), &["commit", "-m", "change both files"]);
-    let nested = Path::new(&observer).join("Nested");
-    f.svn(None, &["checkout", &url, nested.to_str().unwrap()]);
     runtime().block_on(async {
-        let result =
-            crate::svn_update_selection(observer.clone(), vec![named.into()], url.clone(), None)
+        assert!(
+            crate::svn_update(observer.clone(), None, None, None)
                 .await
-                .unwrap();
-        assert!(result.success);
+                .unwrap()
+                .success
+        );
         assert_eq!(
             fs::read_to_string(Path::new(&observer).join(named)).unwrap(),
-            "second selected"
+            "second revision"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&observer).join("text.txt")).unwrap(),
+            "latest text"
+        );
+        assert!(
+            crate::svn_update(observer.clone(), Some(pinned), Some(url.clone()), None)
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(&observer).join(named)).unwrap(),
+            "first revision"
         );
         assert_eq!(
             fs::read_to_string(Path::new(&observer).join("text.txt")).unwrap(),
             "base\n"
         );
-        assert!(crate::svn_update_selection(
-            observer.clone(),
-            vec!["Nested".into()],
-            url.clone(),
-            None
-        )
-        .await
-        .is_err());
         let sparse = f.temp.join("sparse-checkout");
         crate::svn::checkout(&url, sparse.to_str().unwrap(), None, Some("empty"), true)
             .await
@@ -498,11 +512,17 @@ fn automatic_binaries_resolution_keeps_bytes_and_skips_text_and_assets() {
         assert!(no_rules.resolved.is_empty());
         assert!(no_rules.status.is_none());
         assert!(!data.exists());
-        let rule = crate::conflict_rules::prepare_file(&profile, &working).unwrap();
-        assert!(rule.starts_with(&profile));
-        assert_eq!(fs::read(&rule).unwrap(), fs::read(&legacy).unwrap());
+        use crate::conflict_rules::{write_lists, RuleLists};
+        write_lists(
+            &profile,
+            &working,
+            &RuleLists {
+                local: vec!["**/Binaries/**".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         fs::write(&legacy, "manual **\n").unwrap();
-        assert_eq!(crate::conflict_rules::prepare_file(&profile, &working).unwrap(), rule);
         crate::svn::capture_commands(&observer);
         let started = std::time::Instant::now();
         let result = resolve_batch(&data, &profile, &observer, &files, &url)
@@ -549,10 +569,16 @@ fn automatic_binaries_resolution_keeps_bytes_and_skips_text_and_assets() {
                 .len(),
             5
         );
-        fs::write(
-            rule,
-            "# custom binary scope\nincoming **/*.uasset\nincoming Binaries/**\nmanual Binaries/Tree.bin\n",
-        ).unwrap();
+        write_lists(
+            &profile,
+            &working,
+            &RuleLists {
+                incoming: vec!["**/*.uasset".into(), "Binaries/**".into()],
+                manual: vec!["Binaries/Tree.bin".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let result = resolve_batch(&data, &profile, &observer, &files, &url)
             .await.unwrap();
         assert_eq!(result.resolved, ["asset.uasset"]);
@@ -633,9 +659,16 @@ fn automatic_modules_resolution_restores_valid_local_manifests_and_keeps_working
     runtime().block_on(async {
         let data = f.temp.join("modules-data");
         let profile = f.temp.join("modules-profile");
-        let rule = crate::conflict_rules::prepare_file(&profile, &working.canonicalize().unwrap())
-            .unwrap();
-        fs::write(rule, "local **/Binaries/**\n").unwrap();
+        use crate::conflict_rules::{write_lists, RuleLists};
+        write_lists(
+            &profile,
+            &working.canonicalize().unwrap(),
+            &RuleLists {
+                local: vec!["**/Binaries/**".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(!working.join(".forksvn-conflicts").exists());
         let files = files.map(String::from);
         crate::svn::capture_commands(&observer);
@@ -739,9 +772,16 @@ fn automatic_incoming_resolution_uses_conflict_versions_and_preserves_unsafe_con
     runtime().block_on(async {
         let data = f.temp.join("incoming-policy-data");
         let profile = f.temp.join("incoming-profile");
-        let rule = crate::conflict_rules::prepare_file(&profile, &observer.canonicalize().unwrap())
-            .unwrap();
-        fs::write(rule, "incoming **/Binaries/**\n").unwrap();
+        use crate::conflict_rules::{write_lists, RuleLists};
+        write_lists(
+            &profile,
+            &observer.canonicalize().unwrap(),
+            &RuleLists {
+                incoming: vec!["**/Binaries/**".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let candidates = files.map(|(file, _, _, _)| file.to_owned());
         let result = resolve_batch(&data, &profile, path, &candidates, &url)
             .await
@@ -810,12 +850,18 @@ fn automatic_binaries_resolution_maps_subworkspace_paths_and_respects_writer_loc
         let data = f.temp.join("binary-subworkspace-data");
         let profile = f.temp.join("subworkspace-profile");
         let working = Path::new(&path).canonicalize().unwrap();
-        let rule = crate::conflict_rules::prepare_file(&profile, &working).unwrap();
-        fs::write(rule, "local Win64/**\n").unwrap();
+        use crate::conflict_rules::{load, side, write_lists, RuleLists};
+        write_lists(
+            &profile,
+            &working,
+            &RuleLists {
+                local: vec!["Win64/**".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let parent = Path::new(&observer).canonicalize().unwrap();
-        assert!(crate::conflict_rules::load(&profile, &parent)
-            .unwrap()
-            .is_empty());
+        assert!(side(&load(&profile, &parent).unwrap(), "Win64/Local.dll").is_none());
         let guard = w::acquire(&observer).await.unwrap();
         let files = ["Win64/Local.dll".into()];
         assert!(resolve_batch(&data, &profile, &path, &files, &url)

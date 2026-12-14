@@ -651,43 +651,6 @@ async fn svn_update(
     expected_url: Option<String>,
     policy: Option<svn::UpdatePolicy>,
 ) -> Result<CommandResult, String> {
-    run_workspace_update(
-        path,
-        revision,
-        expected_url,
-        Vec::new(),
-        policy.unwrap_or_default(),
-    )
-    .await
-}
-
-#[tauri::command]
-async fn svn_update_selection(
-    path: String,
-    targets: Vec<String>,
-    expected_url: String,
-    policy: Option<svn::UpdatePolicy>,
-) -> Result<CommandResult, String> {
-    if targets.is_empty() || targets.len() > 50 || expected_url.is_empty() {
-        return Err("Select between 1 and 50 paths in a verified working copy".into());
-    }
-    run_workspace_update(
-        path,
-        None,
-        Some(expected_url),
-        targets,
-        policy.unwrap_or_default(),
-    )
-    .await
-}
-
-async fn run_workspace_update(
-    path: String,
-    revision: Option<u64>,
-    expected_url: Option<String>,
-    targets: Vec<String>,
-    policy: svn::UpdatePolicy,
-) -> Result<CommandResult, String> {
     let started = std::time::Instant::now();
     let _writer = workflows::acquire(&path).await?;
     if let Some(expected) = expected_url {
@@ -695,10 +658,9 @@ async fn run_workspace_update(
             return Err("Working-copy source changed; review the revision again".into());
         }
     }
-    let targets = validate_update_targets(&path, targets).await?;
     let check_ms = started.elapsed().as_secs_f64() * 1000.;
     let started = std::time::Instant::now();
-    let result = svn::update_paths(&path, revision, &targets, policy).await;
+    let result = svn::update(&path, revision, policy.unwrap_or_default()).await;
     let update_ms = started.elapsed().as_secs_f64() * 1000.;
     // A failed update can already have changed files. Never let an older cached
     // inventory satisfy a later poll, and do not wait for its scan mutex here.
@@ -723,46 +685,6 @@ async fn run_workspace_update(
             }
         })
         .map_err(|e| e.to_string())
-}
-
-async fn validate_update_targets(
-    path: &str,
-    mut targets: Vec<String>,
-) -> Result<Vec<String>, String> {
-    if targets.is_empty() {
-        return Ok(targets);
-    }
-    let workspace = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-    let identity = workflows::identity(path).await?;
-    let root = fs::canonicalize(&identity.root).map_err(|e| e.to_string())?;
-    let base = svn::info(path).await.map_err(|e| e.to_string())?;
-    targets.sort();
-    targets.dedup();
-    let mut roots: Vec<String> = Vec::new();
-    for target in targets {
-        workflows::safe_child(&workspace, &target)?;
-        let xml =
-            workflows::run(path, &["info", "--xml", "--", &workflows::target(&target)]).await?;
-        let owner = workflows::field(&xml, "wcroot-abspath");
-        let mut url = workflows::valid_url(&base.url)?;
-        url.path_segments_mut()
-            .map_err(|_| "Invalid workspace URL")?
-            .pop_if_empty()
-            .extend(target.split('/'));
-        let owned = !owner.is_empty() && fs::canonicalize(owner).is_ok_and(|owner| owner == root);
-        if !owned || workflows::field(&xml, "url") != url.as_str() {
-            return Err(format!(
-                "An external or switched path needs to be updated from its own workspace: {target}"
-            ));
-        }
-        if !roots
-            .iter()
-            .any(|parent| target.starts_with(&format!("{parent}/")))
-        {
-            roots.push(target);
-        }
-    }
-    Ok(roots)
 }
 
 #[tauri::command]
@@ -1207,13 +1129,14 @@ fn main() {
             workflows::repository_resolve,
             binary_conflicts::repository_resolve_conflict_rules,
             conflict_rules::match_conflict_rules,
-            conflict_rules::create_conflict_rules,
+            conflict_rules::load_conflict_rule_settings,
+            conflict_rules::save_conflict_rule_settings,
+            conflict_rules::preview_conflict_rules,
             workflows::repository_activities,
             configure_svn_executable,
             launch_workspace_path,
             svn_checkout,
             svn_update,
-            svn_update_selection,
             history_actions::history_copy,
             history_actions::history_directory_head,
             history_actions::history_checkout,

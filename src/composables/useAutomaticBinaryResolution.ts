@@ -1,4 +1,4 @@
-import { ref, watch } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useWorkflowStore } from '@/stores/workflows'
@@ -7,6 +7,11 @@ import { useSettings } from '@/composables/useSettings'
 import { matchConflictRules, repositoryResolveConflictRules } from '@/api/workflows'
 
 const BATCH_SIZE = 8
+const rulesRevisions = reactive(new Map<string, number>())
+
+export function notifyConflictRulesChanged(path: string) {
+  rulesRevisions.set(path, (rulesRevisions.get(path) ?? 0) + 1)
+}
 
 // Mount once in the main layout. Read-only status commands remain read-only.
 export function useAutomaticBinaryResolution() {
@@ -29,6 +34,7 @@ export function useAutomaticBinaryResolution() {
       workspace.svnInfo?.url,
       workspace.epoch,
       workspace.historyEpoch,
+      rulesRevisions.get(workspace.currentPath || ''),
       flow.busy,
       running.value,
     ],
@@ -49,7 +55,8 @@ export function useAutomaticBinaryResolution() {
         !url
       )
         return
-      const scope = JSON.stringify([path, url, workspace.epoch, workspace.historyEpoch])
+      const rulesRevision = rulesRevisions.get(path)
+      const scope = JSON.stringify([path, url, workspace.epoch, workspace.historyEpoch, rulesRevision])
       if (attemptScope !== scope) {
         attempted.clear()
         attemptScope = scope
@@ -74,7 +81,8 @@ export function useAutomaticBinaryResolution() {
           if (isCurrent()) pending.forEach(file => attempted.add(file))
           throw error
         }
-        if (!isCurrent() || flow.busy || workspace.statusIsStale || workspace.isLoading ||
+        if (!isCurrent() || rulesRevisions.get(path) !== rulesRevision ||
+            flow.busy || workspace.statusIsStale || workspace.isLoading ||
             !settings.conflictRuleWorkspaces.includes(path)) return
         const matched = new Set(matching)
         for (const file of pending) if (!matched.has(file)) attempted.add(file)

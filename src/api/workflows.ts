@@ -103,8 +103,21 @@ export const repositoryResolveConflictRules = (
   )
 export const matchConflictRules = (path: string, files: string[]) =>
   invoke<string[]>('match_conflict_rules', { path, files })
-export const createConflictRules = (path: string) =>
-  invoke<{ directory: string; file: string }>('create_conflict_rules', { path })
+export interface ConflictRuleLists {
+  local: string[]
+  incoming: string[]
+  manual: string[]
+}
+export interface ConflictRulePreview {
+  decision: keyof ConflictRuleLists | 'overlap' | 'unmatched'
+  matches: ConflictRuleLists
+}
+export const loadConflictRuleSettings = (path: string) =>
+  invoke<ConflictRuleLists>('load_conflict_rule_settings', { path })
+export const saveConflictRuleSettings = (path: string, lists: ConflictRuleLists) =>
+  invoke<void>('save_conflict_rule_settings', { path, lists })
+export const previewConflictRules = (lists: ConflictRuleLists, file: string) =>
+  invoke<ConflictRulePreview>('preview_conflict_rules', { lists, file })
 export const repositoryActivities = () => invoke<Record<string, unknown>[]>('repository_activities')
 export const assetStashCandidates = (path: string, files: string[]) => invoke<AssetNode[]>('asset_stash_candidates', { path, files })
 export const assetStashList = (path: string) => invoke<AssetStash[]>('asset_stash_list', { path })

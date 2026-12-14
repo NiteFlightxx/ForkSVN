@@ -1,11 +1,12 @@
 import { computed, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { svnUpdate, svnUpdateSelection } from '@/api/svn'
+import { svnUpdate } from '@/api/svn'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useWorkflowStore } from '@/stores/workflows'
 import { useWorkspace } from '@/composables/useWorkspace'
 import { useSettings } from '@/composables/useSettings'
+import { presentSuccessSweep } from '@/utils/successSweep'
 
 // Shared across the toolbar and legacy update view, including when hidden.
 export const svnUpdateFeedback = reactive({
@@ -16,7 +17,6 @@ export const svnUpdateFeedback = reactive({
   workspace: '',
   branch: '',
   revision: undefined as number | undefined,
-  targets: [] as string[],
   output: '',
   error: '',
   conflicts: [] as string[],
@@ -35,6 +35,16 @@ export function useSvnUpdate() {
   const { refreshStatusAfterUpdate } = useWorkspace()
   const { t } = useI18n()
   const updating = computed(() => svnUpdateFeedback.running)
+
+  function presentUpdateSuccess(path: string, url: string, generation: number) {
+    void presentSuccessSweep(
+      '[data-update-sweep-origin]',
+      'top',
+      () => ElMessage.success(`${t('common.update')} ${t('common.success')}`),
+      () => generation === updateGeneration &&
+        workspace.currentPath === path && (!url || workspace.svnInfo?.url === url),
+    )
+  }
 
   // The command transcript records the original conflict. The result badge
   // follows fresh local status, including later automatic/manual resolution.
@@ -59,16 +69,17 @@ export function useSvnUpdate() {
       svnUpdateFeedback.conflicts = workspace.rawStatusList
         .filter((item) => item.status_code === 'conflicted' || item.prop_status === 'conflicted')
         .map((item) => item.path)
-      if (!svnUpdateFeedback.conflicts.length) svnUpdateFeedback.state = 'completed'
+      if (!svnUpdateFeedback.conflicts.length) {
+        svnUpdateFeedback.state = 'completed'
+        presentUpdateSuccess(svnUpdateFeedback.workspace, svnUpdateFeedback.branch, updateGeneration)
+      }
     }
   )
 
-  async function updateWorkspace(revision?: number, targets: string[] = []) {
+  async function updateWorkspace(revision?: number) {
     const path = workspace.currentPath
     const url = workspace.svnInfo?.url || ''
     if (!path || workspace.isLoading || workflow.busy || updating.value) return
-    if (targets.length && (!url || workspace.statusIsStale)) return
-    const paths = [...new Set(targets)]
     const policy = settings.updatePolicy
     const generation = ++updateGeneration
     const isCurrent = () =>
@@ -94,7 +105,6 @@ export function useSvnUpdate() {
       workspace: path,
       branch: url,
       revision,
-      targets: paths,
       output: '',
       error: '',
       conflicts: [],
@@ -114,9 +124,7 @@ export function useSvnUpdate() {
         t('menu.update'),
         async () => {
           try {
-            return paths.length
-              ? await svnUpdateSelection(path, paths, url, policy)
-              : await svnUpdate(path, revision, revision === undefined ? undefined : url, policy)
+            return await svnUpdate(path, revision, revision === undefined ? undefined : url, policy)
           } finally {
             // Do not make a successful SVN command wait for full working-copy
             // verification. The existing list remains visible but marked stale.
@@ -142,8 +150,7 @@ export function useSvnUpdate() {
       if (svnUpdateFeedback.state === 'failed')
         workspace.setError(svnUpdateFeedback.error || t('updateProgress.failed'))
       else if (result.conflicts?.length) ElMessage.warning(t('update.conflictsTitle'))
-      else if (!workflow.refreshWarning)
-        ElMessage.success(`${t('common.update')} ${t('common.success')}`)
+      else if (!workflow.refreshWarning) presentUpdateSuccess(path, url, generation)
       return result
     } catch (error) {
       svnUpdateFeedback.state = 'failed'

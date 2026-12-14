@@ -134,10 +134,9 @@ impl Default for UpdatePolicy {
     }
 }
 
-pub async fn update_paths(
+pub async fn update(
     path: &str,
     revision: Option<u64>,
-    paths: &[String],
     policy: UpdatePolicy,
 ) -> Result<String, SvnError> {
     let accept = if policy.recommended {
@@ -157,17 +156,6 @@ pub async fn update_paths(
         args.push("-r".to_string());
         args.push(rev.to_string());
     }
-    if !paths.is_empty() {
-        args.push("--ignore-externals".into());
-        append_targets(
-            &mut args,
-            &paths
-                .iter()
-                .map(|path| format!("{path}@"))
-                .collect::<Vec<_>>(),
-        );
-    }
-
     let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let result = execute_svn(&args_refs, Some(path)).await;
     // Older SVN clients reject the accept value during argument parsing.
@@ -2054,7 +2042,7 @@ mod tests {
     // Uses an isolated local repository; never touches a user's working copy.
     #[test]
     fn incoming_log_and_add_keep_pending_commits_and_deliberate_mime_types() {
-        use super::{incoming_log, update_paths, UpdatePolicy};
+        use super::{incoming_log, update, UpdatePolicy};
         use std::process::Command;
         if Command::new("svnadmin").arg("--version").output().is_err() {
             eprintln!("Skipping local repository test: svnadmin is unavailable");
@@ -2148,7 +2136,7 @@ mod tests {
         run(&other, &["commit", "-m", "remove"]);
         std::fs::write(wc.join("conflict.txt"), "edit\n").unwrap();
         let output = runtime
-            .block_on(update_paths(wc_path, None, &[], UpdatePolicy::default()))
+            .block_on(update(wc_path, None, UpdatePolicy::default()))
             .unwrap();
         assert_eq!(parse_update_conflicts(&output), vec!["conflict.txt"]);
         let statuses = runtime.block_on(super::status(wc_path)).unwrap();

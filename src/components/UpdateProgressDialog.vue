@@ -17,9 +17,6 @@
     <p class="update-elapsed">{{ $t('updateProgress.elapsed', { seconds: elapsed }) }}</p>
     <p class="update-workspace">{{ feedback.workspace }}</p>
     <p v-if="feedback.revision !== undefined" class="update-workspace">r{{ feedback.revision }}</p>
-    <ul v-if="feedback.targets.length" class="update-conflicts">
-      <li v-for="path in feedback.targets" :key="path">{{ path }}</li>
-    </ul>
     <progress
       v-if="feedback.running"
       class="update-indeterminate"

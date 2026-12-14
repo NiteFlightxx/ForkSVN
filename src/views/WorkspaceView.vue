@@ -52,28 +52,6 @@
           >
             <el-icon><RefreshLeft /></el-icon>
           </button>
-          <select
-            v-if="!conflictsMode"
-            v-model="filter"
-            class="changes-status"
-            :aria-label="$t('workspace.fileStatus')"
-          >
-            <option value="all">
-              {{ $t('common.all') }} ({{ visibleStatus.length }})
-            </option>
-            <option value="modified">
-              {{ $t('workspace.statusChanged') }} ({{ visibleStatusCounts.modified }})
-            </option>
-            <option value="added">
-              {{ $t('workspace.statusUnversioned') }} ({{ visibleStatusCounts.added }})
-            </option>
-            <option value="conflicted">
-              {{ $t('status.conflicted') }} ({{ visibleStatusCounts.conflicted }})
-            </option>
-            <option value="missing">
-              {{ $t('status.missing') }} ({{ visibleStatusCounts.missing }})
-            </option>
-          </select>
           <button
             v-if="ignoredCount"
             :title="
@@ -87,11 +65,64 @@
           >
             <el-icon><Eye v-if="showIgnored" /><EyeOff v-else /></el-icon>
           </button>
-          <select v-model="viewMode" :aria-label="$t('sourceUI.viewMode')">
-            <option value="tree">{{ $t('sourceUI.tree') }}</option>
-            <option value="compact">{{ $t('sourceUI.compact') }}</option>
-            <option value="list">{{ $t('sourceUI.list') }}</option>
-          </select>
+          <div class="changes-menus">
+            <el-dropdown v-if="!conflictsMode" trigger="click" placement="bottom-end" @command="filter = $event">
+              <button
+                type="button"
+                class="changes-menu-trigger changes-status"
+                :class="{ 'is-filtered': filter !== 'all' }"
+                data-glass-button
+                :title="statusMenuLabel"
+                :aria-label="statusMenuLabel"
+              >
+                <el-icon><Filter /></el-icon>
+                <span class="changes-menu-label">{{ $t(statusLabels[filter]) }}</span>
+                <span class="changes-menu-count">{{ visibleStatusCounts[filter] }}</span>
+                <el-icon class="glass-menu-chevron"><ArrowDown /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item
+                    v-for="(label, status) in statusLabels"
+                    :key="status"
+                    :command="status"
+                    :aria-current="filter === status ? 'true' : undefined"
+                  >
+                    <span>{{ $t(label) }}</span>
+                    <span class="changes-option-count">{{ visibleStatusCounts[status] }}</span>
+                    <span class="changes-option-check"><Check v-if="filter === status" /></span>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <el-dropdown trigger="click" placement="bottom-end" @command="viewMode = $event">
+              <button
+                type="button"
+                class="changes-menu-trigger changes-view-mode"
+                data-glass-button
+                :title="viewMenuLabel"
+                :aria-label="viewMenuLabel"
+              >
+                <el-icon><component :is="viewModes[viewMode].icon" /></el-icon>
+                <span class="changes-menu-label">{{ $t(viewModes[viewMode].label) }}</span>
+                <el-icon class="glass-menu-chevron"><ArrowDown /></el-icon>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item
+                    v-for="(mode, key) in viewModes"
+                    :key="key"
+                    :command="key"
+                    :icon="mode.icon"
+                    :aria-current="viewMode === key ? 'true' : undefined"
+                  >
+                    <span>{{ $t(mode.label) }}</span>
+                    <span class="changes-option-check"><Check v-if="viewMode === key" /></span>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
         </div>
         <div v-if="workspaceStore.statusIsStale" class="cached-status-notice" role="status">
           {{ $t('workspace.cachedStatus')
@@ -497,6 +528,7 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { useWorkspace } from '@/composables/useWorkspace'
 import { useSettings } from '@/composables/useSettings'
 import { useStagedCommit } from '@/composables/useStagedCommit'
+import { presentSuccessSweep } from '@/utils/successSweep'
 import WorkspaceChangeTree from '@/components/WorkspaceChangeTree.vue'
 import PanelSplitter from '@/components/PanelSplitter.vue'
 import ConflictResolutionDialog from '@/components/ConflictResolutionDialog.vue'
@@ -561,7 +593,14 @@ const {
   refreshStatusAfterDiscard,
 } = useWorkspace()
 
-const filter = ref<'all' | 'modified' | 'added' | 'conflicted' | 'missing'>('all')
+const statusLabels = {
+  all: 'common.all',
+  modified: 'workspace.statusChanged',
+  added: 'workspace.statusUnversioned',
+  conflicted: 'status.conflicted',
+  missing: 'status.missing',
+} as const
+const filter = ref<keyof typeof statusLabels>('all')
 const fileQuery = ref('')
 const conflictRequest = ref<ConflictRequest | null>(null)
 const changeSearchInput = ref<HTMLInputElement | null>(null)
@@ -569,7 +608,12 @@ const activePanel = ref<boolean | null>(null)
 const changeWidth = ref(readPanelSize('orcasvn-changes-width', 340, 240, 700))
 const groupSplit = ref(readPanelSize('orcasvn-changes-split', 50, 20, 80))
 const composerHeight = ref(readPanelSize('orcasvn-fork-composer-height', 160, 140, 420))
-const viewMode = ref<'tree' | 'list' | 'compact'>(
+const viewModes = {
+  tree: { label: 'sourceUI.tree', icon: 'TreeView' },
+  compact: { label: 'sourceUI.compact', icon: 'Document' },
+  list: { label: 'sourceUI.list', icon: 'List' },
+} as const
+const viewMode = ref<keyof typeof viewModes>(
   (() => {
     try {
       const value = localStorage.getItem('orcasvn-changes-mode')
@@ -579,6 +623,7 @@ const viewMode = ref<'tree' | 'list' | 'compact'>(
     }
   })()
 )
+const viewMenuLabel = computed(() => `${t('sourceUI.viewMode')} · ${t(viewModes[viewMode.value].label)}`)
 watch([changeWidth, groupSplit, composerHeight, viewMode], () => {
   try {
     localStorage.setItem('orcasvn-changes-width', String(changeWidth.value))
@@ -939,7 +984,7 @@ const statusFilters = {
   missing: (file: SvnStatus) => file.status_code === 'missing',
 }
 const visibleStatusCounts = computed(() => {
-  const counts = { modified: 0, added: 0, conflicted: 0, missing: 0 }
+  const counts = { all: visibleStatus.value.length, modified: 0, added: 0, conflicted: 0, missing: 0 }
   for (const file of visibleStatus.value) {
     if (statusFilters.modified(file)) counts.modified++
     if (statusFilters.added(file)) counts.added++
@@ -948,6 +993,9 @@ const visibleStatusCounts = computed(() => {
   }
   return counts
 })
+const statusMenuLabel = computed(() =>
+  `${t('workspace.fileStatus')} · ${t(statusLabels[filter.value])} (${visibleStatusCounts.value[filter.value]})`
+)
 const filteredFiles = computed(() => {
   const query = fileQuery.value.trim().toLocaleLowerCase()
   const matchesStatus = statusFilters[conflictsMode.value ? 'conflicted' : filter.value]
@@ -1126,8 +1174,17 @@ watch(conflictsMode, () => {
 
 const doCheckout = () => router.push({ name: 'checkout' })
 
-const doCommit = () => {
-  if (!conflictsMode.value && pendingFileAction.value === null) void submit()
+const doCommit = (event: MouseEvent) => {
+  if (conflictsMode.value || pendingFileAction.value !== null) return
+  const button = event.currentTarget
+  const root = workspaceStore.currentPath
+  const branch = workspaceStore.svnInfo?.url
+  void submit((announce) => presentSuccessSweep(
+    button instanceof HTMLElement ? button : null,
+    'center',
+    announce,
+    () => root === workspaceStore.currentPath && branch === workspaceStore.svnInfo?.url,
+  ))
 }
 
 const hideFileContextMenu = () => {
@@ -1843,12 +1900,13 @@ const discardTargets = async (targets: string[]) => {
   background: var(--md-sys-color-surface-container-lowest);
 }
 .changes-filterbar {
+  container: changes-toolbar / inline-size;
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 6px;
-  height: 36px;
-  min-height: 36px;
+  padding: 4px 8px;
+  height: 38px;
+  min-height: 38px;
   border-bottom: 1px solid var(--md-sys-color-outline-variant);
   background: var(--md-sys-color-surface-container-low);
 }
@@ -1857,7 +1915,7 @@ const discardTargets = async (targets: string[]) => {
   align-items: center;
   min-width: 40px;
   flex: 1;
-  height: 26px;
+  height: 28px;
   gap: 5px;
   padding: 0 7px;
   border-radius: var(--workbench-control-radius);
@@ -1883,30 +1941,103 @@ const discardTargets = async (targets: string[]) => {
 .changes-filterbar .changes-search input:focus-visible {
   outline: 0;
 }
-.changes-filterbar button {
+.changes-filterbar > button {
   display: grid;
   place-items: center;
-  min-width: 24px;
-  height: 24px;
+  min-width: 28px;
+  height: 28px;
   padding: 2px;
   border: 0;
   border-radius: var(--app-radius-sm);
   background: none;
   cursor: pointer;
 }
-.changes-filterbar button:hover:not(:disabled) {
+.changes-filterbar > button:hover:not(:disabled) {
   background: var(--md-sys-state-hover);
 }
-.changes-filterbar button:disabled {
+.changes-filterbar > button:disabled {
   opacity: 0.35;
   cursor: default;
 }
-.changes-filterbar select {
+.changes-filterbar > button[aria-pressed='true'] {
+  color: var(--md-sys-color-on-primary-container);
+  background: var(--md-sys-color-primary-container);
+}
+.changes-menus {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.changes-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 7px;
   border: 0;
-  min-width: 0;
-  background: var(--md-sys-color-surface-container-lowest);
+  border-radius: var(--workbench-control-radius);
+  background: var(--workbench-glass-control);
+  box-shadow: var(--workbench-glass-rim);
+  color: var(--md-sys-color-on-surface);
   font-size: var(--app-font-size-xs);
-  max-width: 96px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.changes-menu-trigger:hover {
+  background: var(--workbench-glass-hover);
+}
+.changes-menu-trigger.is-filtered {
+  background: var(--workbench-glass-selected);
+  color: var(--md-sys-color-on-primary-container);
+}
+.changes-menu-trigger .el-icon {
+  flex: none;
+  font-size: 14px;
+}
+.changes-menu-trigger .glass-menu-chevron {
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.changes-menu-label,
+.changes-menu-count {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 10ch;
+}
+.changes-menu-count,
+.changes-option-count {
+  font-variant-numeric: tabular-nums;
+}
+.changes-menu-count {
+  max-width: 5ch;
+  padding: 1px 5px;
+  border-radius: var(--app-radius-full);
+  background: var(--md-sys-state-hover);
+}
+.changes-option-count,
+.changes-option-check {
+  margin-inline-start: auto;
+  padding-inline-start: 12px;
+}
+.changes-option-count {
+  color: var(--md-sys-color-on-surface-variant);
+}
+.changes-option-check {
+  display: grid;
+  place-items: center;
+  flex: 0 0 25px;
+  color: var(--md-sys-color-primary);
+}
+@container changes-toolbar (max-width: 300px) {
+  .changes-menu-label {
+    display: none;
+  }
+}
+@container changes-toolbar (max-width: 230px) {
+  .changes-menu-count {
+    display: none;
+  }
 }
 .file-list {
   position: relative;
@@ -2119,9 +2250,6 @@ const discardTargets = async (targets: string[]) => {
 @media (max-width: 850px) {
   .workspace-layout {
     grid-template-columns: clamp(220px, var(--changes-width), 46%) 4px minmax(0, 1fr);
-  }
-  .changes-filterbar select {
-    max-width: 70px;
   }
   .right-panel {
     grid-template-rows: 30px minmax(60px, 1fr) 4px minmax(140px, var(--composer-height));

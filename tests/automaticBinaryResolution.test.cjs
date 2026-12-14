@@ -102,12 +102,29 @@ function harness(options = {}) {
     patches,
     activities,
     refreshes,
+    rulesChanged: () => context.exports.notifyConflictRulesChanged(workspace.currentPath),
     stop: () => {
       stop()
       scope.stop()
     },
   }
 }
+
+test('saving new rules rechecks existing conflicts without waiting for a status refresh', async () => {
+  const path = 'Generated/new.bin'
+  let matching = false
+  const h = harness({
+    workspace: { rawStatusList: [entry(path)] },
+    matchConflictRules: async (_workspace, files) => matching ? files : [],
+  })
+  await settle()
+  assert.equal(h.calls.length, 0)
+  matching = true
+  h.rulesChanged()
+  await settle()
+  assert.deepEqual(Array.from(h.calls[0][1]), [path])
+  h.stop()
+})
 
 test('automatic binary resolution waits for fresh idle status, processes directories and records results without a full scan', async () => {
   const h = harness({

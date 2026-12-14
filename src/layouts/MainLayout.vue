@@ -110,36 +110,24 @@
           <el-icon :class="{ 'is-loading': workspaceStore.isLoading }"><Refresh /></el-icon
           ><span>{{ $t('menu.refresh') }}</span>
         </button>
-        <div class="toolbar-split">
-          <button
-            class="tool-button tool-button-update"
-            data-glass-button
-            :data-result="updateButtonResult || undefined"
-            :disabled="!workspaceStore.currentPath || workspaceStore.isLoading || workflow.busy"
-            :title="updateButtonLabel"
-            :aria-label="updateButtonLabel"
-            :aria-busy="updating"
-            @click="updateWorkspace()"
-          >
-            <el-icon :class="{ 'is-loading': updating }">
-              <CircleCheck v-if="updateButtonResult === 'completed'" />
-              <Warning v-else-if="updateButtonResult" />
-              <RefreshRight v-else />
-            </el-icon
-            ><span>{{ $t('menu.update') }}</span>
-          </button>
-          <el-dropdown trigger="click" :disabled="!workspaceStore.svnInfo?.url || workflow.busy" @command="handleShellCommand">
-            <button class="tool-button icon-only options-button" data-glass-button :aria-label="$t('appFlow.updateOptions')" :title="$t('appFlow.updateOptions')" :disabled="!workspaceStore.svnInfo?.url || workflow.busy">
-              <el-icon class="glass-menu-chevron"><ArrowDown /></el-icon>
-            </button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item command="update-revision">{{ $t('appFlow.updateRevision') }}</el-dropdown-item>
-                <el-dropdown-item command="update-paths">{{ $t('appFlow.updatePaths') }}</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
-        </div>
+        <button
+          class="tool-button tool-button-update"
+          data-glass-button
+          data-update-sweep-origin
+          :data-result="updateButtonResult || undefined"
+          :disabled="!workspaceStore.currentPath || workspaceStore.isLoading || workflow.busy"
+          :title="updateButtonLabel"
+          :aria-label="updateButtonLabel"
+          :aria-busy="updating"
+          @click="updateWorkspace()"
+        >
+          <el-icon :class="{ 'is-loading': updating }">
+            <CircleCheck v-if="updateButtonResult === 'completed'" />
+            <Warning v-else-if="updateButtonResult" />
+            <RefreshRight v-else />
+          </el-icon>
+          <span>{{ $t('menu.update') }}</span>
+        </button>
         <div class="toolbar-split">
           <button
             class="tool-button"
@@ -359,24 +347,22 @@
     />
     <OperationDialog />
     <UpdateProgressDialog :can-resume="canResumeUpdate" @review="reviewUpdateConflicts" @retry="retryUpdate" />
-    <el-dialog v-if="updateRequest" :model-value="true" :title="$t('appFlow.' + updateRequest.kind)"
-      width="min(550px, 94vw)" @close="closeUpdateRequest">
-      <p>{{ updateRequest.branch }}</p>
-      <p>{{ $t('appFlow.' + updateRequest.kind + 'Hint') }}</p>
-      <el-input v-if="updateRequest.kind !== 'cleanupCache' && !cleanupPreview" v-model="updateInput"
-        :aria-label="$t('appFlow.' + updateRequest.kind)"
-        :type="updateRequest.kind === 'updateRevision' ? 'text' : 'textarea'"
-        :placeholder="updateRequest.kind === 'updateRevision' ? '12345' : 'Plugins/Example'" />
+    <el-dialog v-if="cleanupRequest" :model-value="true" :title="$t('appFlow.' + cleanupRequest.kind)"
+      width="min(550px, 94vw)" @close="closeCleanupRequest">
+      <p>{{ cleanupRequest.branch }}</p>
+      <p>{{ $t('appFlow.' + cleanupRequest.kind + 'Hint') }}</p>
+      <el-input v-if="cleanupRequest.kind === 'cleanupPaths' && !cleanupPreview" v-model="cleanupInput"
+        :aria-label="$t('appFlow.cleanupPaths')" type="textarea" placeholder="Plugins/Example" />
       <template v-if="cleanupPreview">
         <p>{{ $t('appFlow.cleanupAffected', { count: cleanupPreview.nodes.length }) }}</p>
         <ul class="cleanup-scope"><li v-for="node in cleanupPreview.nodes" :key="node.path">{{ node.path }}</li></ul>
       </template>
-      <p v-if="updateInputError" role="alert">{{ updateInputError }}</p>
+      <p v-if="cleanupError" role="alert">{{ cleanupError }}</p>
       <template #footer>
-        <el-button @click="closeUpdateRequest">{{ $t('common.cancel') }}</el-button>
+        <el-button @click="closeCleanupRequest">{{ $t('common.cancel') }}</el-button>
         <el-button :type="cleanupPreview ? 'danger' : 'primary'" :loading="cleanupChecking"
-          :disabled="workflow.busy" @click="submitUpdateRequest">{{
-            $t(cleanupPreview ? 'common.delete' : updateRequest.kind === 'cleanupPaths' ? 'appFlow.previewCleanup' : 'common.confirm')
+          :disabled="workflow.busy" @click="submitCleanupRequest">{{
+            $t(cleanupPreview ? 'common.delete' : cleanupRequest.kind === 'cleanupPaths' ? 'appFlow.previewCleanup' : 'common.confirm')
           }}</el-button>
       </template>
     </el-dialog>
@@ -485,15 +471,15 @@ watch(
     onCleanup(() => window.clearTimeout(timer))
   },
 )
-const updateRequest = ref<{ kind: 'updateRevision' | 'updatePaths' | 'cleanupCache' | 'cleanupPaths'; workspace: string; branch: string } | null>(null)
-const updateInput = ref('')
-const updateInputError = ref('')
+const cleanupRequest = ref<{ kind: 'cleanupCache' | 'cleanupPaths'; workspace: string; branch: string } | null>(null)
+const cleanupInput = ref('')
+const cleanupError = ref('')
 const cleanupPreview = ref<DiscardPreview | null>(null)
 const cleanupChecking = ref(false)
-function closeUpdateRequest() {
+function closeCleanupRequest() {
   const id = cleanupPreview.value?.id
   cleanupPreview.value = null
-  updateRequest.value = null
+  cleanupRequest.value = null
   if (id) void cancelWorkspaceDiscard(id).catch(() => {})
 }
 const canResumeUpdate = computed(() => Boolean(svnUpdateFeedback?.branch) &&
@@ -520,63 +506,55 @@ function reviewUpdateConflicts() {
 }
 function retryUpdate() {
   if (!canResumeUpdate.value || svnUpdateFeedback.state !== 'failed') return
-  void updateWorkspace(svnUpdateFeedback.revision, [...svnUpdateFeedback.targets])
+  void updateWorkspace(svnUpdateFeedback.revision)
 }
-async function submitUpdateRequest() {
-  const request = updateRequest.value
+async function submitCleanupRequest() {
+  const request = cleanupRequest.value
   if (!request || workflow.busy || cleanupChecking.value || request.workspace !== workspaceStore.currentPath ||
       request.branch !== workspaceStore.svnInfo?.url) return
-  const value = updateInput.value.trim()
-  const fromPaths = request.kind === 'updatePaths' || request.kind === 'cleanupPaths'
-  const paths = fromPaths
-    ? value.split(/\r?\n/).map((line) => line.trim().replace(/\\/g, '/')).filter(Boolean)
-    : []
-  const revision = request.kind === 'updateRevision' ? Number(value) : undefined
-  if ((revision !== undefined && (!/^\d+$/.test(value) || !Number.isSafeInteger(revision))) ||
-      (fromPaths && (!paths.length || paths.length > 50))) {
-    updateInputError.value = t('appFlow.invalidScope')
-    return
-  }
-  if (request.kind === 'cleanupPaths') {
-    const id = cleanupPreview.value?.id
-    if (id) {
-      cleanupPreview.value = null
-      closeUpdateRequest()
-      try {
-        const result = await workflow.perform(t('appFlow.cleanupPaths'), async () => {
-          const outcome = await executeWorkspaceDiscard(id)
-          if (workspaceStore.currentPath === request.workspace && workspaceStore.svnInfo?.url === request.branch &&
-              !(await useWorkspace().applyStatusPatch(outcome.status))) workflow.refreshWarning = true
-          return { ...outcome, output: outcome.completedPaths.join('\n') }
-        }, true, false)
-        if (result.error && workspaceStore.currentPath === request.workspace) workspaceStore.setError(result.error)
-      } catch (error) {
-        workspaceStore.setError(String(error))
-      }
-      return
-    }
-    cleanupChecking.value = true
-    updateInputError.value = ''
-    try {
-      const preview = await previewLocalCleanup(request.workspace, request.branch, paths)
-      if (request === updateRequest.value) cleanupPreview.value = preview
-      else void cancelWorkspaceDiscard(preview.id).catch(() => {})
-    } catch (error) {
-      if (request === updateRequest.value) updateInputError.value = String(error)
-    } finally {
-      cleanupChecking.value = false
-    }
-    return
-  }
-  updateRequest.value = null
   if (request.kind === 'cleanupCache') {
+    closeCleanupRequest()
     try {
       await workflow.perform(t('appFlow.cleanupCache'),
         () => svnCleanupCache(request.workspace, request.branch), true, false)
     } catch (error) {
       workspaceStore.setError(String(error))
     }
-  } else await updateWorkspace(revision, paths)
+    return
+  }
+  const id = cleanupPreview.value?.id
+  if (id) {
+    cleanupPreview.value = null
+    closeCleanupRequest()
+    try {
+      const result = await workflow.perform(t('appFlow.cleanupPaths'), async () => {
+        const outcome = await executeWorkspaceDiscard(id)
+        if (workspaceStore.currentPath === request.workspace && workspaceStore.svnInfo?.url === request.branch &&
+            !(await useWorkspace().applyStatusPatch(outcome.status))) workflow.refreshWarning = true
+        return { ...outcome, output: outcome.completedPaths.join('\n') }
+      }, true, false)
+      if (result.error && workspaceStore.currentPath === request.workspace) workspaceStore.setError(result.error)
+    } catch (error) {
+      workspaceStore.setError(String(error))
+    }
+    return
+  }
+  const paths = cleanupInput.value.split(/\r?\n/).map((line) => line.trim().replace(/\\/g, '/')).filter(Boolean)
+  if (!paths.length || paths.length > 50) {
+    cleanupError.value = t('appFlow.invalidCleanupPaths')
+    return
+  }
+  cleanupChecking.value = true
+  cleanupError.value = ''
+  try {
+    const preview = await previewLocalCleanup(request.workspace, request.branch, paths)
+    if (request === cleanupRequest.value) cleanupPreview.value = preview
+    else void cancelWorkspaceDiscard(preview.id).catch(() => {})
+  } catch (error) {
+    if (request === cleanupRequest.value) cleanupError.value = String(error)
+  } finally {
+    cleanupChecking.value = false
+  }
 }
 const { loadWorkspace, openWorkspace, refreshStatus, refreshStatusIfStale, refreshStatusOnFocus, openStartupWorkspace } =
   useWorkspace()
@@ -820,17 +798,13 @@ async function handleShellCommand(command: string) {
   if (command === 'sidebar') return toggleSidebar()
   if (command === 'branches') return focusBranches()
   if (command === 'update') return updateWorkspace()
-  const scopedCommands = {
-    'update-revision': 'updateRevision', 'update-paths': 'updatePaths',
-    'cleanup-cache': 'cleanupCache', 'cleanup-paths': 'cleanupPaths',
-  } as const
-  if (Object.prototype.hasOwnProperty.call(scopedCommands, command)) {
+  if (command === 'cleanup-cache' || command === 'cleanup-paths') {
     const workspace = workspaceStore.currentPath, branch = workspaceStore.svnInfo?.url
     if (!workspace || !branch || workflow.busy) return
-    updateInput.value = ''
-    updateInputError.value = ''
-    updateRequest.value = {
-      kind: scopedCommands[command as keyof typeof scopedCommands],
+    cleanupInput.value = ''
+    cleanupError.value = ''
+    cleanupRequest.value = {
+      kind: command === 'cleanup-cache' ? 'cleanupCache' : 'cleanupPaths',
       workspace, branch,
     }
     return
@@ -1275,13 +1249,28 @@ button:disabled {
 .tool-button:hover:not(:disabled, [data-result], [aria-expanded='true']) {
   background: var(--md-sys-state-hover);
 }
+.tool-button-update {
+  font-weight: 600;
+}
 .tool-button-update:not(:disabled, [data-result]) {
   background: var(--workbench-glass-primary);
   color: var(--md-sys-color-on-primary);
-  font-weight: 600;
 }
 .tool-button-update:not(:disabled, [data-result]):hover {
   background: var(--md-sys-color-primary-hover);
+}
+.tool-button-update:disabled:not([aria-busy='true']) {
+  opacity: 1;
+  color: var(--md-sys-color-on-surface-variant);
+  background: var(--workbench-glass-control);
+  box-shadow: inset 0 0 0 1px var(--workbench-glass-edge);
+}
+@media (forced-colors: active) {
+  .tool-button-update:disabled:not([aria-busy='true']) {
+    color: GrayText;
+    outline: 1px solid GrayText;
+    outline-offset: -1px;
+  }
 }
 .tool-button .el-icon {
   font-size: 17px;

@@ -40,7 +40,7 @@ export function useStagedCommit() {
     notice.value = ''
   }, { flush: 'sync' })
 
-  async function submit() {
+  async function submit(presentSuccess?: (announce: () => void) => Promise<void>) {
     const root = workspace.currentPath
     const branch = workspace.svnInfo?.url
     if (!canSubmit.value || !root || !branch) return
@@ -97,7 +97,18 @@ export function useStagedCommit() {
       } catch {
         // The SVN commit has already succeeded.
       }
-      if (isCurrent()) ElMessage.success(t('experience.commitSuccess'))
+      if (!isCurrent()) return
+      let announced = false
+      const announce = () => {
+        if (announced || !isCurrent()) return
+        announced = true
+        ElMessage.success(t('experience.commitSuccess'))
+      }
+      if (presentSuccess) {
+        void Promise.resolve().then(() => presentSuccess(announce)).catch(announce)
+      } else {
+        announce()
+      }
     } catch (failure) {
       if (isCurrent() && !error.value) error.value = String(failure)
     } finally {
