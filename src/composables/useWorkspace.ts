@@ -307,6 +307,14 @@ export function useWorkspace() {
     return trackRequest(path, () => performRefreshStatus(true, true, false), true, true)
   }
 
+  function refreshStatusAfterStash(path: string, url: string): Promise<boolean> {
+    invalidateWorkspaceSnapshot(path)
+    if (path !== workspaceStore.currentPath || url !== (workspaceStore.svnInfo?.url || ''))
+      return Promise.resolve(false)
+    workspaceStore.setStatusIsStale(true)
+    return trackRequest(path, () => performRefreshStatus(true, true, false), true, true)
+  }
+
   function refreshStatusAfterDiscard(patch: DiscardStatusPatch | null): Promise<boolean> {
     const path = workspaceStore.currentPath
     if (!path) return Promise.resolve(false)
@@ -425,5 +433,5 @@ export function useWorkspace() {
     if (launchPath && launchError && !workspaceStore.error) reportStatusError(launchPath, launchError)
   }
 
-  return { loadWorkspace, openWorkspace, restoreLastWorkspace, openStartupWorkspace, refreshStatus, refreshStatusAfterMutation, refreshStatusAfterUpdate, refreshStatusAfterDiscard, applyStatusPatch: refreshStatusAfterDiscard, applyCommitResult, refreshStatusIfStale, refreshStatusOnFocus }
+  return { loadWorkspace, openWorkspace, restoreLastWorkspace, openStartupWorkspace, refreshStatus, refreshStatusAfterMutation, refreshStatusAfterUpdate, refreshStatusAfterStash, refreshStatusAfterDiscard, applyStatusPatch: refreshStatusAfterDiscard, applyCommitResult, refreshStatusIfStale, refreshStatusOnFocus }
 }

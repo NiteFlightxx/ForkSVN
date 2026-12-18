@@ -195,41 +195,39 @@ fn spawn_command(mut command: Command) -> Result<(), String> {
 
 #[tauri::command]
 async fn delete_unversioned(path: String, files: Vec<String>) -> Result<CommandResult, String> {
-    let _writer = workflows::acquire(&path).await?;
+    let identity = workflows::identity(&path).await?;
+    let _writer = workflows::acquire_identity(&identity)?;
     let workspace = fs::canonicalize(&path).map_err(|e| format!("invalid workspace path: {e}"))?;
+    let root = fs::canonicalize(&identity.root).map_err(|e| e.to_string())?;
+    let prefix = workspace
+        .strip_prefix(root)
+        .map_err(|_| "Outside working copy")?;
+    let paths = files
+        .iter()
+        .map(|file| {
+            workflows::safe_child(&workspace, file)?;
+            Ok(prefix.join(file).to_string_lossy().replace('\\', "/"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let statuses = svn::scoped_status(&identity.root, &paths).await?;
     let mut removed = Vec::new();
 
     // Validate the entire selection before deleting anything; never trust a stale UI status.
-    for file in &files {
-        workflows::ensure_owned(&path, file).await?;
-        let target = workflows::safe_child(Path::new(&path), file)?;
-        let xml = workflows::run(
-            &path,
-            &[
-                "status",
-                "--xml",
-                "--depth",
-                "empty",
-                "--",
-                &workflows::target(file),
-            ],
-        )
-        .await?;
-        if !svn::parse_status_xml(&xml)
-            .map_err(|e| e.to_string())?
-            .iter()
-            .any(|s| s.status_code == "unversioned")
+    for (file, relative) in files.iter().zip(&paths) {
+        if !statuses
+            .get(relative)
+            .is_some_and(|status| status.status_code == "unversioned")
         {
             return Err(format!("Path is no longer unversioned: {file}"));
         }
-        let mut pending = vec![target];
+        let mut pending = vec![workflows::safe_child(&workspace, file)?];
         while let Some(next) = pending.pop() {
             let relative = next
-                .strip_prefix(&path)
+                .strip_prefix(&workspace)
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .replace('\\', "/");
-            workflows::safe_child(Path::new(&path), &relative)?;
+            workflows::safe_child(&workspace, &relative)?;
             if next.is_dir() {
                 if next.join(".svn").exists() || next.join(".git").exists() {
                     return Err(format!(
@@ -1159,6 +1157,7 @@ fn main() {
             svn_tools::workspace_compare,
             file_actions::ignore_workspace_item,
             file_actions::export_workspace_patch,
+            file_actions::workspace_diff_selection,
             asset_stash::asset_stash_candidates,
             asset_stash::asset_stash_create,
             asset_stash::asset_stash_list,
@@ -1178,8 +1177,10 @@ fn main() {
             workflows::repository_undo,
             workflows::repository_conflicts,
             workflows::repository_conflict_detail,
+            workflows::repository_conflict_details,
             conflict_review::conflict_children,
             tree_resolution::preview_tree_resolution,
+            tree_resolution::preview_tree_resolutions,
             tree_resolution::execute_tree_resolution,
             tree_resolution::tree_recovery_list,
             tree_resolution::tree_recovery_files,
@@ -1190,6 +1191,7 @@ fn main() {
             property_resolution::preview_property_resolution,
             property_resolution::execute_property_resolution,
             workflows::repository_resolve,
+            workflows::repository_resolve_selected,
             binary_conflicts::repository_resolve_conflict_rules,
             conflict_rules::match_conflict_rules,
             conflict_rules::load_conflict_rule_settings,

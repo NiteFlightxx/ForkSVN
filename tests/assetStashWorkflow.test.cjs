@@ -38,10 +38,21 @@ function harness(inspect, options = {}) {
     '@/stores/workflows': { useWorkflowStore: () => flow },
     '@/stores/stash': { useStashStore: () => ({ entries: options.legacy || [], currentEntries: path => (options.legacy || []).filter(entry => entry.workspacePath === path) }) },
     '@/stores/workspace': { useWorkspaceStore: () => workspace },
+    '@/composables/useWorkspace': { useWorkspace: () => ({
+      refreshStatusAfterStash: (...args) => {
+        calls.push(['local-status', ...args])
+        return options.refreshStatus?.() || Promise.resolve(true)
+      },
+    }) },
     '@/api/workflows': {
       assetStashCandidates: async (...args) => { calls.push(['inspect', ...args]); return inspect(...args) },
       assetStashPreview: options.filePreview || (async (_id, path) => ({path, base:'base', working:'edited', size:6})),
       assetStashCreate: async (...args) => { calls.push(['create', ...args]); return { id: 'synthetic-stash', warning: null } },
+      assetStashCheck: async (...args) => { calls.push(['check', ...args]); return options.check?.() || [] },
+      assetStashApply: async (...args) => {
+        calls.push(['apply', ...args])
+        return { phase: args[2] ? 'popped' : 'complete', warning: null }
+      },
       assetStashDelete: async id => calls.push(['delete', id]),
       assetStashImport: async path => { calls.push(['import', path]); return { id: 'imported' } },
       assetStashMigrate: async () => { calls.push(['migrate']); return [] },
@@ -49,7 +60,7 @@ function harness(inspect, options = {}) {
   }
   const script = fs.readFileSync('src/components/AssetStashPanel.vue', 'utf8').match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
   const context = { exports: {}, require: name => { assert.ok(name in mocks, name); return mocks[name] } }
-  const code = ts.transpileModule(script + '\nexports.state = { selected, selectedKey, selectedLegacy, nodeTree, filePreview, previewNode, select, inspect, preview, inspecting, files, openCreate, startCreate, creatingDialog, creationContext, canCreate, create, name, error, importStash, remove, migrate };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText
+  const code = ts.transpileModule(script + '\nexports.state = { selected, selectedKey, selectedLegacy, nodeTree, filePreview, previewNode, select, inspect, preview, inspecting, files, openCreate, startCreate, creatingDialog, creationContext, canCreate, create, name, error, importStash, remove, migrate, restore, checkingRestore, restoreAction };', { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText
   const scope = vue.effectScope()
   scope.run(() => vm.runInNewContext(code, context))
   if (!context.exports.state.creationContext.value) context.exports.state.creationContext.value = {path:'/wc',url:flow.identity.url}
@@ -67,6 +78,29 @@ test('stash library operations refresh only the library after a successful write
     ['perform', 'flow.migrate', true, false], ['stash-refresh'],
   ])
   assert.deepEqual(h.calls.filter(call => call[0] === 'error'), [])
+  h.stop()
+})
+
+test('a stash restore shows preflight, prevents a duplicate request, and completes before status refresh', async () => {
+  let checked, refreshFinished
+  const entry = { ...stash('saved', ['Content/A.uasset']), phase: 'complete', warning: null }
+  const h = harness(async () => [], {
+    stashes: [entry],
+    check: () => new Promise(resolve => { checked = resolve }),
+    refreshStatus: () => new Promise(resolve => { refreshFinished = resolve }),
+  })
+  const pending = h.restore(entry, false)
+  await settle()
+  assert.equal(h.checkingRestore.value, true)
+  await h.restore(entry, true)
+  assert.equal(h.calls.filter(call => call[0] === 'check').length, 1)
+  checked([])
+  await pending
+  assert.equal(h.checkingRestore.value, false)
+  assert.equal(h.restoreAction.value, null)
+  assert.deepEqual(h.calls.map(call => call[0]), ['check', 'perform', 'apply', 'local-status'])
+  assert.deepEqual(h.calls[1], ['perform', 'flow.applyStash', true, false])
+  refreshFinished(true)
   h.stop()
 })
 

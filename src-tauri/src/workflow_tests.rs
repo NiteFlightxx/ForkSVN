@@ -5,6 +5,207 @@ use std::{
     process::Command,
 };
 
+#[test]
+fn batch_audit_conflict_preview_and_resolution_keep_per_file_recovery() {
+    let f = Fixture::new();
+    let root = f.root();
+    let files: Vec<_> = (0..24)
+        .map(|index| format!("batch-{index:02} @.txt"))
+        .collect();
+    let targets: Vec<_> = files.iter().map(|file| w::target(file)).collect();
+    for file in &files {
+        fs::write(root.join(file), "base\n").unwrap();
+    }
+    let mut args = vec!["add", "--"];
+    args.extend(targets.iter().map(String::as_str));
+    f.svn(Some(&f.dev), &args);
+    f.svn(Some(&f.dev), &["commit", "-m", "seed conflict batch"]);
+    let observer = f.temp.join("observer");
+    let observer = observer.to_str().unwrap();
+    let branch = format!("{}/dev", f.url);
+    f.svn(None, &["checkout", &branch, observer]);
+    for file in &files {
+        fs::write(Path::new(observer).join(file), "incoming\n").unwrap();
+        fs::write(root.join(file), "local\n").unwrap();
+    }
+    fs::write(root.join("unrelated.txt"), "keep local\n").unwrap();
+    f.svn(Some(observer), &["commit", "-m", "incoming conflict batch"]);
+    f.svn(Some(&f.dev), &["update", "--accept", "postpone"]);
+    runtime().block_on(async {
+        let measure = |phase, started: std::time::Instant| {
+            let commands = crate::svn::take_commands(&f.dev);
+            eprintln!(
+                "audit {phase}: {} commands in {:.1} ms",
+                commands.len(),
+                started.elapsed().as_secs_f64() * 1000.
+            );
+            commands
+        };
+        crate::svn::capture_commands(&f.dev);
+        let started = std::time::Instant::now();
+        for file in &files {
+            assert_eq!(
+                w::repository_conflict_detail(f.dev.clone(), file.clone())
+                    .await
+                    .unwrap()
+                    .conflict
+                    .unwrap()
+                    .kind,
+                "content"
+            );
+        }
+        assert_eq!(measure("single_conflict_details", started).len(), 96);
+        crate::svn::capture_commands(&f.dev);
+        let started = std::time::Instant::now();
+        let details = w::repository_conflict_details(f.dev.clone(), files.clone())
+            .await
+            .unwrap();
+        assert_eq!(details.conflicts.len(), files.len());
+        assert!(details.failures.is_empty());
+        assert_eq!(measure("batched_conflict_details", started).len(), 3);
+        let data = f.temp.join("data");
+        crate::svn::capture_commands(&f.dev);
+        let started = std::time::Instant::now();
+        let outcome =
+            w::resolve_selected(&data, &f.dev, &files, "theirs-full", &details.identity.url)
+                .await
+                .unwrap();
+        let commands = measure("manual_resolution", started);
+        assert_eq!(outcome.resolved, files);
+        assert!(outcome.failures.is_empty());
+        assert_eq!(
+            commands.iter().filter(|args| args[0] == "resolve").count(),
+            1
+        );
+        assert_eq!(
+            commands.iter().filter(|args| args[0] == "proplist").count(),
+            1
+        );
+        assert_eq!(
+            fs::read_dir(data.join("recovery")).unwrap().count(),
+            files.len()
+        );
+        for file in &files {
+            assert_eq!(fs::read(root.join(file)).unwrap(), b"incoming\n");
+        }
+        assert_eq!(
+            fs::read(root.join("unrelated.txt")).unwrap(),
+            b"keep local\n"
+        );
+    });
+}
+
+#[test]
+fn batch_audit_cleanup_patch_and_missing_targets_share_queries() {
+    let f = Fixture::new();
+    let root = f.root();
+    let names: Vec<_> = (0..24)
+        .map(|index| format!("edit {index:02}@.txt"))
+        .collect();
+    let targets: Vec<_> = names.iter().map(|file| w::target(file)).collect();
+    let mut args = vec!["add", "--"];
+    args.extend(targets.iter().map(String::as_str));
+    for file in &names {
+        fs::write(root.join(file), "base\n").unwrap();
+    }
+    f.svn(Some(&f.dev), &args);
+    f.svn(Some(&f.dev), &["commit", "-m", "seed patches"]);
+    let loose = root.join("scratch");
+    fs::create_dir(&loose).unwrap();
+    for file in &names {
+        fs::write(root.join(file), "patch content\n").unwrap();
+        fs::write(loose.join(file), "scratch data\n").unwrap();
+    }
+    fs::write(root.join("text.txt"), "exclude from the patch\n").unwrap();
+    let unusual = "literal @ name.txt";
+    fs::write(root.join(unusual), "old\n").unwrap();
+    f.svn(Some(&f.dev), &["add", "--", &w::target(unusual)]);
+    f.svn(
+        Some(&f.dev),
+        &[
+            "commit",
+            "-m",
+            "escaped filename",
+            "--",
+            &w::target(unusual),
+        ],
+    );
+    fs::write(root.join(unusual), "new\n").unwrap();
+    runtime().block_on(async {
+        let info = w::identity(&f.dev).await.unwrap();
+        let measure = |phase, started: std::time::Instant| {
+            let commands = crate::svn::take_commands(&f.dev);
+            eprintln!(
+                "audit {phase}: {} commands in {:.1} ms",
+                commands.len(),
+                started.elapsed().as_secs_f64() * 1000.
+            );
+            commands
+        };
+        let patch = f.temp.join("changes.patch");
+        crate::svn::capture_commands(&f.dev);
+        let started = std::time::Instant::now();
+        crate::file_actions::export_patch(&f.dev, &names, &patch, &info.url)
+            .await
+            .unwrap();
+        let commands = measure("patch_export", started);
+        assert_eq!(commands.iter().filter(|args| args[0] == "diff").count(), 1);
+        let text = fs::read_to_string(&patch).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("Index: "))
+                .count(),
+            names.len()
+        );
+        assert!(!text.contains("exclude from the patch"));
+        let escaped = f.temp.join("escaped.patch");
+        crate::file_actions::export_patch(&f.dev, &[unusual.into()], &escaped, &info.url)
+            .await
+            .unwrap();
+        let text = fs::read_to_string(escaped).unwrap();
+        assert!(
+            text.contains("Index: literal @ name.txt") && text.contains("+new"),
+            "{text}"
+        );
+
+        crate::svn::capture_commands(&f.dev);
+        let started = std::time::Instant::now();
+        let selection = crate::discard::preview_local_cleanup(
+            f.dev.clone(),
+            info.url.clone(),
+            vec!["scratch".into()],
+        )
+        .await
+        .unwrap();
+        let cleared = crate::discard::execute(&selection.id).await.unwrap();
+        let commands = measure("cleanup_preview_and_execute", started);
+        assert!(cleared.error.is_none(), "{:?}", cleared.error);
+        assert_eq!(cleared.completed_paths.len(), names.len() + 1);
+        assert!(!loose.exists());
+        assert!(commands.len() < 14, "{commands:?}");
+
+        for file in &names {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        crate::svn::capture_commands(&f.dev);
+        let started = std::time::Instant::now();
+        let statuses = crate::svn::selection_status(&f.dev, &names).await.unwrap();
+        let commands = measure("missing_target_preflight", started);
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|row| row.status_code == "missing")
+                .count(),
+            names.len()
+        );
+        assert_eq!(commands.iter().filter(|args| args[0] == "info").count(), 1);
+        assert_eq!(
+            fs::read(root.join("text.txt")).unwrap(),
+            b"exclude from the patch\n"
+        );
+    });
+}
+
 pub(crate) struct Fixture {
     pub(crate) temp: PathBuf,
     pub(crate) url: String,
@@ -1971,12 +2172,12 @@ fn stash_preview_batches_metadata_and_deduplicates_overlapping_selections() {
         .all(|row| row.status == "modified" && !row.directory));
     assert_eq!(
         commands.iter().filter(|args| args[0] == "status").count(),
-        1
+        2
     );
-    // Root identity, ownership of the selected directory, and one batched info.
+    // Root identity and one info batch. Parent ownership is checked with scoped status.
     assert_eq!(
         commands.iter().filter(|args| args[0] == "info").count(),
-        3,
+        2,
         "{commands:?}"
     );
     assert!(commands
@@ -2005,7 +2206,7 @@ fn stash_preview_batches_metadata_and_deduplicates_overlapping_selections() {
             .iter()
             .map(|args| args[0].as_str())
             .collect::<Vec<_>>(),
-        ["info", "status", "info"],
+        ["info", "status", "status"],
         "one ownership check for the shared parent"
     );
 }
@@ -2255,6 +2456,98 @@ fn corrupt_payload_does_not_overwrite_or_consume_a_stash() {
             [0, 1, 255, 7]
         );
         assert_eq!(stash::read(&data, &record.id).unwrap().phase, "complete");
+    });
+}
+
+#[test]
+fn restoring_a_stashed_directory_deletion_protects_uncaptured_descendants() {
+    let f = Fixture::new();
+    f.seed_directory();
+    let data = f.temp.join("data");
+    f.svn(
+        Some(&f.dev),
+        &["propset", "svn:ignore", "local.user", "folder"],
+    );
+    f.svn(Some(&f.dev), &["commit", "-m", "ignore local files"]);
+    f.svn(Some(&f.dev), &["delete", "folder"]);
+    runtime().block_on(async {
+        let info = w::identity(&f.dev).await.unwrap();
+        let record = stash::create(&data, &f.dev, "remove tree", &["folder".into()], &info.url)
+            .await
+            .unwrap();
+        assert_eq!(record.phase, "complete", "{record:?}");
+        let ignored = f.root().join("folder/local.user");
+        fs::write(&ignored, "ignored local file").unwrap();
+        let error = stash::apply(&data, &f.dev, &record.id, true, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("Uncaptured item") && error.contains("folder/local.user"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&ignored).unwrap(), b"ignored local file");
+        fs::remove_file(ignored).unwrap();
+
+        fs::write(f.root().join("folder/new.txt"), "new repository file").unwrap();
+        f.svn(Some(&f.dev), &["add", "folder/new.txt"]);
+        f.svn(Some(&f.dev), &["commit", "-m", "later repository child"]);
+        let error = stash::apply(&data, &f.dev, &record.id, true, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("Uncaptured item") && error.contains("folder/new.txt"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(f.root().join("folder/new.txt")).unwrap(),
+            b"new repository file"
+        );
+        assert_eq!(
+            fs::read(f.root().join("folder/a.txt")).unwrap(),
+            b"original-a"
+        );
+        assert_eq!(stash::read(&data, &record.id).unwrap().phase, "complete");
+    });
+}
+
+#[test]
+fn old_directory_only_stash_backs_up_its_original_clean_children() {
+    let f = Fixture::new();
+    f.seed_directory();
+    let data = f.temp.join("data");
+    f.svn(Some(&f.dev), &["delete", "folder"]);
+    runtime().block_on(async {
+        let info = w::identity(&f.dev).await.unwrap();
+        let record = stash::create(
+            &data,
+            &f.dev,
+            "old folder stash",
+            &["folder".into()],
+            &info.url,
+        )
+        .await
+        .unwrap();
+        assert!(record.nodes.iter().any(|node| node.path == "folder/a.txt"));
+        let dir = data.join("stashes/v2").join(&record.id);
+        let mut old = serde_json::to_value(&record).unwrap();
+        old.as_object_mut().unwrap().remove("completeDeletions");
+        old["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|node| node["path"] == "folder");
+        w::atomic_json(&dir.join("manifest.json"), &old).unwrap();
+        let popped = stash::apply(&data, &f.dev, &record.id, true, &[])
+            .await
+            .unwrap();
+        assert_eq!(popped.phase, "popped", "{popped:?}");
+        assert!(!f.root().join("folder").exists());
+        let backup = fs::read_dir(dir.join("recovery"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(backup.join("1")).unwrap(), b"original-a");
     });
 }
 

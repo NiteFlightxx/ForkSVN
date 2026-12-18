@@ -6,7 +6,7 @@
       >
       <div class="actions">
         <el-button
-          :disabled="flow.busy || !workspace.currentPath || !flow.identity"
+          :disabled="stashBusy || !workspace.currentPath || !flow.identity"
           @click="openCreate"
           ><el-icon><Plus /></el-icon>{{ $t('flow.createStash') }}</el-button
         ><el-dropdown trigger="click"
@@ -69,22 +69,23 @@
       <main class="stash-inspector">
         <div class="actions">
           <template v-if="selected"
-            ><el-button :disabled="flow.busy" @click="restore(selected, false)">{{
+            ><el-button :loading="restoreAction === 'apply'" :disabled="stashBusy" @click="restore(selected, false)">{{
               $t('flow.applyStash')
             }}</el-button
-            ><el-button :disabled="flow.busy" @click="restore(selected, true)">{{
+            ><el-button :loading="restoreAction === 'pop'" :disabled="stashBusy" @click="restore(selected, true)">{{
               $t('flow.pop')
             }}</el-button
-            ><el-button :disabled="flow.busy" @click="exportStash(selected)">{{
+            ><el-button :disabled="stashBusy" @click="exportStash(selected)">{{
               $t('flow.export')
             }}</el-button
-            ><el-button :disabled="flow.busy" @click="remove(selected)">{{
+            ><el-button :disabled="stashBusy" @click="remove(selected)">{{
               $t('flow.delete')
             }}</el-button></template
           ><el-button v-if="selectedLegacy" :disabled="flow.busy" @click="migrate">{{
             $t('experience.migrate')
           }}</el-button>
         </div>
+        <p v-if="checkingRestore" role="status">{{ $t('experience.checking') }}</p>
         <p v-if="selected?.warning" class="error">{{ selected.warning }}</p>
         <p v-if="selectedLegacy" class="legacy-hint">{{ $t('experience.legacyHint') }}</p>
         <DiffViewer v-if="selectedLegacy" :text="selectedLegacy.patch" compact />
@@ -190,6 +191,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { useWorkflowStore } from '@/stores/workflows'
 import { useStashStore } from '@/stores/stash'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useWorkspace } from '@/composables/useWorkspace'
 import {
   assetStashCandidates,
   assetStashCreate,
@@ -209,6 +211,10 @@ const flow = useWorkflowStore(),
   router = useRouter(),
   { t } = useI18n()
 const legacyStore = useStashStore()
+const { refreshStatusAfterStash } = useWorkspace()
+const restoreAction = ref<'apply' | 'pop' | null>(null)
+const checkingRestore = ref(false)
+const stashBusy = computed(() => flow.busy || restoreAction.value !== null)
 const legacyOpen = ref(false)
 const stashWidth = ref(readPanelSize('orcasvn-stash-width', 330, 240, 600))
 watch(stashWidth, (value) => {
@@ -253,16 +259,16 @@ const menuItems = computed(() =>
   selectedLegacy.value
     ? [{ id: 'migrate', label: t('experience.migrate'), disabled: flow.busy }]
     : [
-        { id: 'apply', label: t('flow.applyStash'), disabled: flow.busy },
-        { id: 'pop', label: t('flow.pop'), disabled: flow.busy },
-        { id: 'export', label: t('flow.export'), disabled: flow.busy },
-        { id: 'remove', label: t('flow.delete'), disabled: flow.busy, separator: true },
+        { id: 'apply', label: t('flow.applyStash'), disabled: stashBusy.value },
+        { id: 'pop', label: t('flow.pop'), disabled: stashBusy.value },
+        { id: 'export', label: t('flow.export'), disabled: stashBusy.value },
+        { id: 'remove', label: t('flow.delete'), disabled: stashBusy.value, separator: true },
       ]
 )
 async function menuAction(action: string) {
   if (!menu.value) return
   flow.stashMenu = null
-  if (flow.busy) return
+  if (stashBusy.value) return
   if (action === 'migrate') return migrate()
   const entry = selected.value
   if (!entry) return
@@ -282,7 +288,7 @@ const contextMatches = () =>
   creationContext.value?.path === workspace.currentPath &&
   creationContext.value?.url === flow.identity?.url
 const canCreate = computed(
-  () => contextMatches() && !inspecting.value && !flow.busy && preview.value.length > 0
+  () => contextMatches() && !inspecting.value && !stashBusy.value && preview.value.length > 0
 )
 const filePreview = ref<Awaited<ReturnType<typeof assetStashPreview>> | null>(null)
 let previewGeneration = 0
@@ -326,7 +332,7 @@ function select(rows: { path: string }[]) {
   error.value = ''
 }
 function startCreate(requested: string[]) {
-  if (flow.busy || !workspace.currentPath || !flow.identity?.url) return
+  if (stashBusy.value || !workspace.currentPath || !flow.identity?.url) return
   select([...new Set(requested.filter((path) => path.trim()))].map((path) => ({ path })))
   creationContext.value = { path: workspace.currentPath, url: flow.identity.url }
   name.value = `WIP ${new Date().toLocaleString()}`
@@ -363,6 +369,16 @@ async function inspect() {
     if (request === inspectionGeneration) inspecting.value = false
   }
 }
+function performStashMutation(title: string, path: string, operation: () => Promise<AssetStash>) {
+  const url = workspace.svnInfo?.url || ''
+  return flow.perform(title, async () => {
+    try {
+      return await operation()
+    } finally {
+      void refreshStatusAfterStash(path, url)
+    }
+  }, true, false)
+}
 async function create() {
   const path = workspace.currentPath,
     url = flow.identity?.url
@@ -370,7 +386,7 @@ async function create() {
   const selection = [...files.value]
   const stashName = name.value
   try {
-    const entry = await flow.perform(t('flow.createStash'), () =>
+    const entry = await performStashMutation(t('flow.createStash'), path, () =>
       assetStashCreate(path, stashName, selection, url)
     )
     creatingDialog.value = false
@@ -386,7 +402,8 @@ async function create() {
 async function restore(entry: AssetStash, pop: boolean) {
   const path = workspace.currentPath
   const branch = flow.identity?.url
-  if (!path) return
+  if (!path || stashBusy.value) return
+  restoreAction.value = pop ? 'pop' : 'apply'
   try {
     await ElMessageBox.confirm(
       `${entry.name}\n${entry.identity.url || t('flow.unknown')}\n→ ${path}\n${entry.legacy ? entry.warning || '' : ''}\n${t('flow.restoreConfirm')}`,
@@ -394,7 +411,10 @@ async function restore(entry: AssetStash, pop: boolean) {
       { type: 'warning' }
     )
     if (workspace.currentPath !== path || flow.identity?.url !== branch) return
+    checkingRestore.value = true
     const collisions = await assetStashCheck(path, entry.id)
+    checkingRestore.value = false
+    if (workspace.currentPath !== path || flow.identity?.url !== branch) return
     if (collisions.length)
       await ElMessageBox.confirm(
         `${t('flow.overwriteConfirm')}\n${collisions.map((c) => c.path).join('\n')}`,
@@ -402,17 +422,21 @@ async function restore(entry: AssetStash, pop: boolean) {
         { type: 'warning' }
       )
     if (workspace.currentPath !== path || flow.identity?.url !== branch) return
-    const result = await flow.perform(pop ? t('flow.pop') : t('flow.applyStash'), () =>
+    const result = await performStashMutation(pop ? t('flow.pop') : t('flow.applyStash'), path, () =>
       assetStashApply(path, entry.id, pop, collisions)
     )
-    if (workspace.currentPath === path && flow.identity?.url === branch && pop && result.phase === 'popped') {
+    if (workspace.currentPath === path && flow.identity?.url === branch &&
+        (result.phase !== entry.phase || result.warning !== entry.warning)) {
       await flow.refreshStashes()
-      if (workspace.currentPath === path && route.query.id === entry.id && route.query.kind !== 'legacy')
+      if (pop && result.phase === 'popped' && workspace.currentPath === path && route.query.id === entry.id && route.query.kind !== 'legacy')
         await router.replace({ query: {} })
     }
     if (result.warning) ElMessage.warning(result.warning)
   } catch (e) {
     if (e !== 'cancel' && e !== 'close') ElMessage.error(String(e))
+  } finally {
+    checkingRestore.value = false
+    restoreAction.value = null
   }
 }
 async function remove(entry: AssetStash) {
@@ -479,7 +503,7 @@ watch(
     () => route.query.files,
     () => workspace.currentPath,
     () => flow.identity?.url,
-    () => flow.busy,
+    stashBusy,
   ],
   () => {
     const file = route.query.file,
@@ -488,7 +512,7 @@ watch(
       (file === undefined && requested === undefined) ||
       !workspace.currentPath ||
       !flow.identity?.url ||
-      flow.busy
+      stashBusy.value
     )
       return
     const paths = Array.isArray(requested)

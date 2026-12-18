@@ -132,8 +132,9 @@ import { useI18n } from 'vue-i18n'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useWorkflowStore } from '@/stores/workflows'
 import {
-  repositoryConflictDetail,
+  repositoryConflictDetails,
   repositoryResolve,
+  repositoryResolveSelected,
   type Conflict,
   type Identity,
 } from '@/api/workflows'
@@ -209,25 +210,14 @@ async function load() {
   failures.value = []
   currentFile.value = ''
   try {
-    const conflicts: Conflict[] = []
-    let info: Identity | null = null
-    for (const file of [...new Set(request.files)]) {
-      try {
-        const result = await repositoryConflictDetail(request.workspace, file)
-        if (current !== generation || props.request !== request || !isCurrent()) return
-        if (info && (info.root !== result.identity.root || info.url !== result.identity.url))
-          throw new Error(t('fileMenu.changed'))
-        info = result.identity
-        if (result.conflict) conflicts.push(result.conflict)
-        else loadIssues.value.push({ path: file, error: t('conflictDialog.noConflicts') })
-      } catch (e) {
-        if (current !== generation || !isCurrent()) return
-        loadIssues.value.push({ path: file, error: String(e) })
-      }
-    }
-    if (!info) throw new Error(t('conflictDialog.noConflicts'))
-    items.value = selectedConflicts(request.workspace, info.root, request.files, conflicts)
-    identity.value = info
+    const result = await repositoryConflictDetails(request.workspace, request.files)
+    if (current !== generation || props.request !== request || !isCurrent()) return
+    loadIssues.value = [
+      ...result.missing.map(path => ({ path, error: t('conflictDialog.noConflicts') })),
+      ...Object.entries(result.failures).map(([path, error]) => ({ path, error })),
+    ]
+    items.value = selectedConflicts(request.workspace, result.identity.root, request.files, result.conflicts)
+    identity.value = result.identity
     if (!items.value.length) error.value = t('conflictDialog.noConflicts')
   } catch (e) {
     if (current === generation && isCurrent()) error.value = String(e)
@@ -249,7 +239,7 @@ async function apply() {
     await flow.perform(
       t('conflictDialog.title'),
       async () => {
-        for (const item of selected) {
+        for (const item of selected.filter(item => item.kind === 'tree')) {
           if (!isCurrent() || props.request !== request || current !== generation)
             throw new Error(t('fileMenu.changed'))
           currentFile.value = item.path
@@ -263,6 +253,22 @@ async function apply() {
             completed.value.push(item.path)
           } catch (e) {
             failures.value.push({ path: item.path, error: String(e) })
+          }
+        }
+        const regular = selected.filter(item => item.kind !== 'tree').map(item => item.path)
+        if (regular.length) {
+          if (!isCurrent() || props.request !== request || current !== generation)
+            throw new Error(t('fileMenu.changed'))
+          currentFile.value = regular[0]
+          try {
+            const result = await repositoryResolveSelected(request.workspace, regular, choice, info.url)
+            if (isCurrent() && result.status && !(await useWorkspace().applyStatusPatch(result.status)))
+              flow.refreshWarning = true
+            completed.value.push(...result.resolved)
+            failures.value.push(...Object.entries(result.failures).map(([path, error]) => ({ path, error })))
+          } catch (error) {
+            if (isCurrent() && !(await useWorkspace().applyStatusPatch(null))) flow.refreshWarning = true
+            throw error
           }
         }
         return {

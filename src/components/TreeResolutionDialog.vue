@@ -99,7 +99,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import {
   executeTreeResolution,
-  previewTreeResolution,
+  previewTreeResolutions,
   type TreeResolutionPreview,
   type TreeResolutionResult,
 } from '@/api/workflows'
@@ -135,17 +135,13 @@ async function load() {
   selected.value = []
   error.value = ''
   try {
-    for (const file of [...new Set(props.files)]) {
-      if (!current()) return
-      try {
-        const preview = await previewTreeResolution(props.workspace, file)
-        if (!current()) return
-        rows.value.push({ file, preview, keep: [] })
-      } catch (e) {
-        if (!current()) return
-        rows.value.push({ file, error: String(e), keep: [] })
-      }
-    }
+    const previews = await previewTreeResolutions(props.workspace, [...new Set(props.files)])
+    if (!current()) return
+    rows.value = previews.map(({ file, preview, error }) => ({
+      file, preview: preview ?? undefined, error: error ?? undefined, keep: [],
+    }))
+  } catch (e) {
+    if (current()) error.value = String(e)
   } finally {
     loading.value = false
   }
@@ -168,9 +164,19 @@ async function apply() {
       finished.value = true
       for (const result of applied) {
         results.value.set(result.file, result)
-        if (current() && !(await useWorkspace().applyStatusPatch(result.status))) {
-          flow.refreshWarning = true
-        }
+      }
+      const patches = applied.flatMap(result => result.status ? [result.status] : [])
+      const first = patches[0]
+      if (current() && applied.length) {
+        const combined = patches.length === applied.length && first
+          ? {
+              ...first,
+              paths: [...new Set(patches.flatMap(patch => patch.paths))],
+              subtrees: [...new Set(patches.flatMap(patch => patch.subtrees))],
+              entries: [...new Map(patches.flatMap(patch => patch.entries.map(entry => [entry.path, entry] as const))).values()],
+            }
+          : null
+        if (!(await useWorkspace().applyStatusPatch(combined))) flow.refreshWarning = true
       }
       if (current()) emit('applied', applied.filter((result) => !result.error).map((result) => result.file))
       const failure = applied.find((result) => result.error)

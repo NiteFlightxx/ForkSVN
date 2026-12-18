@@ -2,6 +2,7 @@ use crate::{svn, workflows as w};
 use quick_xml::{events::Event, Reader};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -633,32 +634,145 @@ fn deletion(xml: &str, relative_url: &str) -> w::Result<Option<Option<String>>> 
     }
 }
 
-async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
-    if file
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return Err("Select an exact file or directory below the workspace".into());
-    }
-    let detail = w::repository_conflict_detail(workspace.into(), file.into()).await?;
-    let info = detail.identity;
-    let root = Path::new(&info.root);
+struct InspectionBatch {
+    identity: w::Identity,
+    workspace_url: String,
+    head: Option<Result<u64, String>>,
+    history: BTreeMap<String, Result<String, String>>,
+}
+
+async fn inspect_many(
+    workspace: &str,
+    files: &[String],
+) -> w::Result<BTreeMap<String, w::Result<Inspection>>> {
     let scoped = fs::canonicalize(workspace).map_err(|e| e.to_string())?;
-    let full = w::safe_child(&scoped, file)?;
-    let relative = full
-        .strip_prefix(fs::canonicalize(root).map_err(|e| e.to_string())?)
-        .map_err(|_| "Target outside working copy")?
-        .to_str()
-        .ok_or("Unsupported local file name")?
-        .replace('\\', "/");
-    let workspace_info = svn::info(workspace).await.map_err(|e| e.to_string())?;
-    let local_parent = relative.rsplit_once('/').map_or(".", |(parent, _)| parent);
-    let parent_xml = w::run(
-        &info.root,
-        &["info", "--xml", "--", &w::target(local_parent)],
+    let valid: Vec<_> = files
+        .iter()
+        .filter(|file| {
+            file.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                && w::safe_child(&scoped, file).is_ok()
+        })
+        .cloned()
+        .collect();
+    let details = w::repository_conflict_details(workspace.into(), valid.clone()).await?;
+    let root = fs::canonicalize(&details.identity.root).map_err(|e| e.to_string())?;
+    let prefix = scoped
+        .strip_prefix(&root)
+        .map_err(|_| "Outside working copy")?;
+    let workspace_url = if prefix.as_os_str().is_empty() {
+        details.identity.url.clone()
+    } else {
+        svn::info(workspace).await.map_err(|e| e.to_string())?.url
+    };
+    let mut batch = InspectionBatch {
+        identity: details.identity,
+        workspace_url,
+        head: None,
+        history: BTreeMap::new(),
+    };
+    let targets: BTreeMap<_, _> = valid
+        .into_iter()
+        .map(|file| {
+            let relative = prefix.join(&file).to_string_lossy().replace('\\', "/");
+            (file, relative)
+        })
+        .collect();
+    let paths: Vec<_> = targets.values().cloned().collect();
+    let parents: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            path.rsplit_once('/')
+                .map_or(".", |(parent, _)| parent)
+                .to_owned()
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (parents, parent_errors) =
+        svn::target_documents(&batch.identity.root, &["info", "--xml"], &parents, b"entry").await;
+    let (mut statuses, mut status_errors) = svn::target_documents(
+        &batch.identity.root,
+        &[
+            "status",
+            "--xml",
+            "--verbose",
+            "--no-ignore",
+            "--ignore-externals",
+            "--depth",
+            "infinity",
+        ],
+        &paths,
+        b"target",
     )
-    .await?;
-    let local_xml = status(&info.root, &relative).await?;
+    .await;
+    let mut conflicts: BTreeMap<_, _> = details
+        .conflicts
+        .into_iter()
+        .map(|c| (c.path.clone(), c))
+        .collect();
+    let mut failures = details.failures;
+    let mut results = BTreeMap::new();
+    for file in files {
+        let result = async {
+            let relative = targets
+                .get(file)
+                .ok_or("Select an exact file or directory below the workspace")?;
+            if let Some(error) = failures
+                .remove(file)
+                .or_else(|| status_errors.remove(relative))
+            {
+                return Err(error);
+            }
+            let parent = relative.rsplit_once('/').map_or(".", |(parent, _)| parent);
+            let parent_xml = parents.get(parent).ok_or_else(|| {
+                parent_errors
+                    .get(parent)
+                    .cloned()
+                    .unwrap_or_else(|| format!("SVN info missing: {parent}"))
+            })?;
+            let local_xml = format!(
+                "<status>{}</status>",
+                statuses.remove(relative).unwrap_or_default()
+            );
+            let full = w::safe_child(&scoped, file)?;
+            inspect_target(
+                workspace,
+                file,
+                relative.clone(),
+                full,
+                local_xml,
+                parent_xml,
+                conflicts.remove(relative),
+                &mut batch,
+            )
+            .await
+        }
+        .await;
+        results.insert(file.clone(), result);
+    }
+    Ok(results)
+}
+
+async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
+    inspect_many(workspace, &[file.to_owned()])
+        .await?
+        .remove(file)
+        .ok_or("Missing resolution preview")?
+}
+
+async fn inspect_target(
+    workspace: &str,
+    file: &str,
+    relative: String,
+    full: PathBuf,
+    local_xml: String,
+    parent_xml: &str,
+    detail: Option<w::Conflict>,
+    batch: &mut InspectionBatch,
+) -> w::Result<Inspection> {
+    let info = batch.identity.clone();
+    let root = Path::new(&info.root);
+    let workspace_url = &batch.workspace_url;
     let rows = svn::parse_status_xml(&local_xml).map_err(|e| e.to_string())?;
     if local_xml.contains("file-external=\"true\"")
         || rows
@@ -667,11 +781,11 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
     {
         return Err("The selection contains a switched path or a working-copy external".into());
     }
-    let orphan = detail.conflict.is_none()
+    let orphan = detail.is_none()
         && rows.iter().any(|row| {
             row.path == relative && ["unversioned", "ignored"].contains(&row.status_code.as_str())
         });
-    let replacement = detail.conflict.is_none()
+    let replacement = detail.is_none()
         && rows
             .iter()
             .any(|row| row.path == relative && row.status_code == "replaced");
@@ -702,7 +816,7 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
     } else {
         None
     };
-    let conflict = detail.conflict.as_ref();
+    let conflict = detail.as_ref();
     let summary = conflict.and_then(|c| c.summary.as_ref());
     if !orphan && !replacement && !summary.is_some_and(|s| s.tree_conflict) {
         return Err(
@@ -710,8 +824,8 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
                 .into(),
         );
     }
-    let current_url = child_url(&workspace_info.url, file)?;
-    if Some(w::field(&parent_xml, "url").as_str())
+    let current_url = child_url(workspace_url, file)?;
+    if Some(w::field(parent_xml, "url").as_str())
         != current_url.rsplit_once('/').map(|(parent, _)| parent)
     {
         return Err("The selected parent is switched to a different repository path".into());
@@ -743,24 +857,32 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
             }
         }
     } else {
-        let head = w::run(
-            workspace,
-            &[
-                "info",
-                "--xml",
-                "-r",
-                "HEAD",
-                "--",
-                &format!("{}@HEAD", workspace_info.url),
-            ],
-        )
-        .await?;
-        if w::field(&head, "uuid") != info.uuid {
-            return Err("The repository identity changed".into());
+        if batch.head.is_none() {
+            batch.head = Some(
+                async {
+                    let head = w::run(
+                        workspace,
+                        &[
+                            "info",
+                            "--xml",
+                            "-r",
+                            "HEAD",
+                            "--",
+                            &format!("{workspace_url}@HEAD"),
+                        ],
+                    )
+                    .await?;
+                    if w::field(&head, "uuid") != info.uuid {
+                        return Err("The repository identity changed".into());
+                    }
+                    Ok(svn::parse_info_xml(&head)
+                        .map_err(|e| e.to_string())?
+                        .revision)
+                }
+                .await,
+            );
         }
-        preview.revision = svn::parse_info_xml(&head)
-            .map_err(|e| e.to_string())?
-            .revision;
+        preview.revision = batch.head.as_ref().expect("HEAD inspected").clone()?;
         let pinned = format!("{}@{}", current_url, preview.revision);
         match w::run(workspace, &["info", "--xml", "--", &pinned]).await {
             Ok(xml) => {
@@ -792,23 +914,30 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
                     .rsplit_once('/')
                     .ok_or("Missing repository parent")?
                     .0;
-                let history = w::run(
-                    workspace,
-                    &[
-                        "log",
-                        "--xml",
-                        "--verbose",
-                        "--stop-on-copy",
-                        "--limit",
-                        "200",
-                        "-r",
-                        &format!("{}:1", preview.revision),
-                        "--",
-                        &format!("{parent}@{}", preview.revision),
-                    ],
-                )
-                .await?;
-                match deletion(&history, &path)? {
+                let history_key = format!("{parent}@{}", preview.revision);
+                if !batch.history.contains_key(&history_key) {
+                    let history = w::run(
+                        workspace,
+                        &[
+                            "log",
+                            "--xml",
+                            "--verbose",
+                            "--stop-on-copy",
+                            "--limit",
+                            "200",
+                            "-r",
+                            &format!("{}:1", preview.revision),
+                            "--",
+                            &history_key,
+                        ],
+                    )
+                    .await;
+                    batch.history.insert(history_key.clone(), history);
+                }
+                let history = batch.history[&history_key]
+                    .as_ref()
+                    .map_err(String::clone)?;
+                match deletion(history, &path)? {
                     Some(None) => {
                         preview.kind = "none".into();
                         preview.mode = "delete";
@@ -920,7 +1049,7 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
         }
         let fingerprint = serde_json::to_vec(&(
             &info,
-            &workspace_info.url,
+            workspace_url,
             &relative,
             &preview,
             w::canonical_xml_fingerprint(&local_xml)?,
@@ -938,7 +1067,7 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
     }
     Ok(Inspection {
         identity: info,
-        workspace_url: workspace_info.url,
+        workspace_url: workspace_url.clone(),
         relative,
         full,
         orphan,
@@ -952,6 +1081,82 @@ async fn inspect(workspace: &str, file: &str) -> w::Result<Inspection> {
 #[tauri::command]
 pub async fn preview_tree_resolution(workspace: String, file: String) -> w::Result<Preview> {
     Ok(inspect(&workspace, &file).await?.preview)
+}
+
+#[derive(Serialize)]
+pub struct BatchPreview {
+    file: String,
+    preview: Option<Preview>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn preview_tree_resolutions(
+    workspace: String,
+    files: Vec<String>,
+) -> w::Result<Vec<BatchPreview>> {
+    let mut previews = inspect_many(&workspace, &files).await?;
+    Ok(files
+        .into_iter()
+        .filter_map(|file| {
+            previews.remove(&file).map(|result| match result {
+                Ok(inspection) => BatchPreview {
+                    file,
+                    preview: Some(inspection.preview),
+                    error: None,
+                },
+                Err(error) => BatchPreview {
+                    file,
+                    preview: None,
+                    error: Some(error),
+                },
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+#[test]
+fn batch_audit_tree_previews_share_head_and_parent_history() {
+    use crate::workflow_tests::{runtime, Fixture};
+
+    let fixture = Fixture::new();
+    let files: Vec<_> = (0..6).map(|index| format!("orphan-{index}.txt")).collect();
+    for file in &files {
+        fs::write(fixture.root().join(file), "uncaptured local data").unwrap();
+    }
+    crate::svn::capture_commands(&fixture.dev);
+    let started = std::time::Instant::now();
+    let rows = runtime()
+        .block_on(preview_tree_resolutions(fixture.dev.clone(), files))
+        .unwrap();
+    let commands = crate::svn::take_commands(&fixture.dev);
+    eprintln!(
+        "audit tree_previews: {} commands in {:.1} ms",
+        commands.len(),
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    assert_eq!(rows.len(), 6);
+    assert!(
+        rows.iter().all(|row| row
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.mode == "unknown")),
+        "{:?}",
+        rows.iter().map(|row| &row.error).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|args| args[0] == "info" && args.windows(2).any(|pair| pair == ["-r", "HEAD"]))
+            .count(),
+        1
+    );
+    assert_eq!(commands.iter().filter(|args| args[0] == "log").count(), 1);
+    assert_eq!(
+        commands.iter().filter(|args| args[0] == "status").count(),
+        2
+    );
 }
 
 #[derive(Debug, Serialize)]
@@ -1777,13 +1982,20 @@ async fn execute(
     let info = w::identity(workspace).await?;
     let _guard = w::acquire_identity(&info)?;
     let mut checked: Vec<(String, Inspection, Vec<String>)> = Vec::new();
+    let paths: Vec<_> = selections
+        .iter()
+        .map(|selection| selection.file.clone())
+        .collect();
+    let mut inspections = inspect_many(workspace, &paths).await?;
     for Selection {
         file,
         fingerprint,
         mut keep,
     } in selections
     {
-        let current = inspect(workspace, &file).await?;
+        let current = inspections
+            .remove(&file)
+            .ok_or("Missing resolution preview")??;
         if current.identity != info
             || fingerprint.is_empty()
             || current.preview.fingerprint != fingerprint

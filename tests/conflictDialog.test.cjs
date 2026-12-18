@@ -66,9 +66,35 @@ function harness(options = {}) {
               (options.conflicts || [conflict('plugin.dll')]).find((item) => item.path === file) ||
               null,
           },
+    repositoryConflictDetails: async (path, files) => {
+      const identity = { root: '/fixture/wc', url: 'file:///fixture/dev' }
+      const result = { identity, conflicts: [], missing: [], failures: {} }
+      for (const file of files) {
+        try {
+          const details = await api.repositoryConflictDetail(path, file)
+          result.identity = details.identity
+          if (details.conflict) result.conflicts.push(details.conflict)
+          else result.missing.push(file)
+        } catch (error) {
+          result.failures[file] = String(error)
+        }
+      }
+      return result
+    },
     repositoryResolve: async (...args) => {
       calls.push(args)
       return options.resolve ? options.resolve(...args) : { error: null, conflicts: [] }
+    },
+    repositoryResolveSelected: async (path, files, strategy, branch) => {
+      calls.push([path, Array.from(files), strategy, branch])
+      const result = { resolved: [], failures: {}, status: { paths: Array.from(files) } }
+      for (const file of files) {
+        const outcome = options.resolve ? await options.resolve(path, file, strategy, branch) : { conflicts: [] }
+        if (outcome.error || outcome.conflicts.includes(file))
+          result.failures[file] = outcome.error || 'unresolved'
+        else result.resolved.push(file)
+      }
+      return result
     },
   }
   const mocks = {
@@ -145,7 +171,7 @@ test('each explicit choice maps to its correct SVN resolution strategy', async (
     await settle()
     h.strategy.value = strategy
     await h.apply()
-    assert.deepEqual(h.calls[0], ['/fixture/wc', 'plugin.dll', strategy, 'file:///fixture/dev'])
+    assert.deepEqual(h.calls[0], ['/fixture/wc', ['plugin.dll'], strategy, 'file:///fixture/dev'])
     assert.equal(h.events.at(-1)[0], 'resolved')
     assert.equal(h.refreshes(), 1)
     h.stop()
@@ -188,13 +214,13 @@ test('partial batch failure retains completed paths and leaves the remaining con
   await settle()
   await h.apply()
   assert.deepEqual(Array.from(h.completed.value), ['first.dll'])
-  assert.equal(h.calls.length, 2)
+  assert.equal(h.calls.length, 1)
   assert.match(h.error.value, /partial:1[\s\S]*locked/)
   assert.equal(
     h.events.some((event) => event[0] === 'resolved'),
     false
   )
-  assert.equal(h.refreshes(), 2)
+  assert.equal(h.refreshes(), 1)
   h.stop()
 })
 test('property and tree conflicts require manual acknowledgement and disallow whole-file replacement', async () => {
@@ -261,7 +287,7 @@ test('a fixed incoming choice resolves content conflicts and explicitly retains 
   await h.apply()
   assert.deepEqual(
     h.calls.map((args) => args[1]),
-    ['content.txt']
+    [['content.txt']]
   )
   assert.equal(h.calls[0][2], 'theirs-full')
   h.stop()
@@ -290,11 +316,11 @@ test('batch failures retain successes, continue other paths, and retry only fail
   await h.apply()
   assert.deepEqual(Array.from(h.completed.value), ['first.txt', 'third.txt'])
   assert.equal(h.failures.value[0].path, 'second.txt')
-  assert.equal(h.calls.length, 3)
+  assert.equal(h.calls.length, 1)
   await h.apply()
   assert.deepEqual(
     h.calls.map((args) => args[1]),
-    ['first.txt', 'second.txt', 'third.txt', 'second.txt']
+    [['first.txt', 'second.txt', 'third.txt'], ['second.txt']]
   )
   assert.equal(h.events.at(-1)[0], 'resolved')
   h.stop()
@@ -316,7 +342,7 @@ test('failed detail reads stay visible when other selected paths finish successf
   await h.apply()
   assert.deepEqual(
     h.calls.map((args) => args[1]),
-    ['ready.txt']
+    [['ready.txt']]
   )
   assert.equal(
     h.events.some((event) => event[0] === 'resolved'),

@@ -232,11 +232,22 @@ async fn capture_status(
         }
     }
     let (mut metadata, mut properties) = node_metadata(&info.root, selected, &by_path).await?;
+    let unversioned: Vec<_> = selected
+        .iter()
+        .filter(|path| by_path[path.as_str()].status_code == "unversioned")
+        .cloned()
+        .collect();
+    let unversioned_status = svn::scoped_status(&info.root, &unversioned).await?;
     for path in selected {
         let full = child(root, path)?;
         let status = by_path[path.as_str()];
         if status.status_code == "unversioned" {
-            w::ensure_owned(&info.root, path).await?;
+            if !unversioned_status
+                .get(path)
+                .is_some_and(|status| status.status_code == "unversioned")
+            {
+                return Err(format!("Path is no longer unversioned: {path}"));
+            }
             walk(root, path, &mut nodes)?;
             continue;
         }
@@ -428,58 +439,30 @@ fn store_plan(plan: Plan) -> w::Result<Preview> {
 
 async fn capture_cleanup(identity: &w::Identity, selected: &[String]) -> w::Result<Vec<Node>> {
     let root = &identity.root;
-    let mut paths = BTreeSet::new();
-    for target in selected {
-        w::safe_child(Path::new(root), target)?;
-        paths.insert(target.clone());
-        for ancestor in Path::new(target)
-            .ancestors()
-            .skip(1)
-            .filter(|p| !p.as_os_str().is_empty())
+    let statuses = svn::scoped_status(root, selected).await?;
+    for status in statuses.values() {
+        if status.switched
+            || status.history
+            || status.prop_status == "conflicted"
+            || !matches!(
+                status.status_code.as_str(),
+                "normal" | "modified" | "none" | "unversioned" | "ignored"
+            )
         {
-            paths.insert(ancestor.to_string_lossy().replace('\\', "/"));
-        }
-    }
-    let paths: Vec<_> = paths.into_iter().collect();
-    let mut statuses = BTreeMap::new();
-    for group in target_batches(&paths) {
-        let xml = run_targets(
-            root,
-            &[
-                "status",
-                "--xml",
-                "--verbose",
-                "--no-ignore",
-                "--ignore-externals",
-                "--depth",
-                "empty",
-            ],
-            group,
-        )
-        .await?;
-        for entry in svn::parse_status_xml(&xml).map_err(|e| e.to_string())? {
-            if entry.switched
-                || entry.history
-                || !["normal", "modified", "none", "unversioned", "ignored"]
-                    .contains(&entry.status_code.as_str())
-            {
-                return Err(format!(
-                    "Resolve the SVN state before cleaning: {}",
-                    entry.path
-                ));
-            }
-            statuses.insert(entry.path, entry.status_code);
+            return Err(format!(
+                "Resolve the SVN state before cleaning: {}",
+                status.path
+            ));
         }
     }
     let mut nodes = BTreeMap::new();
     for path in selected {
         if !statuses
             .get(path)
-            .is_some_and(|status| ["unversioned", "ignored"].contains(&status.as_str()))
+            .is_some_and(|status| matches!(status.status_code.as_str(), "unversioned" | "ignored"))
         {
             return Err(format!("Select an unversioned or ignored path: {path}"));
         }
-        w::ensure_owned(root, path).await?;
         walk(Path::new(root), path, &mut nodes)?;
     }
     Ok(nodes.into_values().collect())
@@ -564,7 +547,7 @@ pub async fn execute(id: &str) -> w::Result<Outcome> {
         }) {
             revert_exact(&plan, &mut attempted_exact).await
         } else {
-            apply(&plan, &mut outcome).await
+            apply(&plan, &mut outcome, &mut attempted_exact).await
         };
     let operation_ms = started.elapsed().as_millis();
     if let Err(error) = result {
@@ -695,91 +678,114 @@ async fn status_after_discard(plan: &Plan) -> w::Result<StatusPatch> {
         entries: fresh.into_values().collect(),
     })
 }
-async fn apply(plan: &Plan, outcome: &mut Outcome) -> w::Result<()> {
+async fn apply(plan: &Plan, outcome: &mut Outcome, attempted: &mut Vec<String>) -> w::Result<()> {
     let root = &plan.identity.root;
-    let mut recursively_reverted: Vec<String> = Vec::new();
-    // Parents precede children for SVN scheduling; child deletion comes later.
-    for node in &plan.nodes {
-        if node.status == "unversioned" {
+    let mut recursive = Vec::new();
+    let mut shallow = Vec::new();
+    for node in plan
+        .nodes
+        .iter()
+        .filter(|node| node.status != "unversioned")
+    {
+        if recursive
+            .iter()
+            .any(|parent: &String| under(&node.path, parent))
+        {
             continue;
         }
-        if !recursively_reverted.iter().any(|p| under(&node.path, p)) {
-            let recursive =
-                node.directory && ["added", "deleted", "missing"].contains(&node.status.as_str());
+        if node.directory && matches!(node.status.as_str(), "added" | "deleted" | "missing") {
+            recursive.push(node.path.clone());
+        } else {
+            shallow.push(node.path.clone());
+        }
+    }
+    // Only structural roots use depth infinity. Every batch revalidates its
+    // own selection before writing, including all selected descendants.
+    for (targets, depth) in [(&recursive, "infinity"), (&shallow, "empty")] {
+        for batch in target_batches(targets) {
             let expected: Vec<_> = plan
                 .nodes
                 .iter()
-                .filter(|n| n.path == node.path || (recursive && under(&n.path, &node.path)))
+                .filter(|node| {
+                    batch.iter().any(|path| {
+                        node.path == *path || (depth == "infinity" && under(&node.path, path))
+                    })
+                })
                 .cloned()
                 .collect();
-            let selected: Vec<_> = expected.iter().map(|n| n.path.clone()).collect();
+            let selected: Vec<_> = expected.iter().map(|node| node.path.clone()).collect();
             if w::identity(root).await? != plan.identity
                 || capture(&plan.identity, &selected).await? != expected
             {
-                return Err(format!("Selection changed; retained: {}", node.path));
+                return Err(format!("Selection changed; retained: {}", batch[0]));
             }
-            w::run(
-                root,
-                &[
-                    "revert",
-                    "--depth",
-                    if recursive { "infinity" } else { "empty" },
-                    "--",
-                    &w::target(&node.path),
-                ],
-            )
-            .await?;
-            if recursive {
-                recursively_reverted.push(node.path.clone());
-            }
-        }
-        if !node.remove {
-            outcome.completed_paths.push(node.path.clone());
+            attempted.extend(
+                expected
+                    .iter()
+                    .filter(|node| !node.remove)
+                    .map(|node| node.path.clone()),
+            );
+            run_targets(root, &["revert", "--depth", depth], batch).await?;
         }
     }
-    for node in plan.nodes.iter().rev().filter(|n| n.remove) {
+
+    let remove: Vec<_> = plan
+        .nodes
+        .iter()
+        .rev()
+        .filter(|node| node.remove)
+        .map(|node| node.path.clone())
+        .collect();
+    for batch in target_batches(&remove) {
         if w::identity(root).await? != plan.identity {
             return Err("Working-copy branch changed; remaining paths retained".into());
         }
-        w::ensure_owned(root, &node.path).await?;
-        let full = child(Path::new(root), &node.path)?;
-        if full.exists() {
-            let xml = w::run(
-                root,
-                &[
-                    "status",
-                    "--xml",
-                    "--no-ignore",
-                    "--verbose",
-                    "--depth",
-                    "empty",
-                    "--",
-                    &w::target(&node.path),
-                ],
-            )
-            .await?;
-            let statuses = svn::parse_status_xml(&xml).map_err(|e| e.to_string())?;
+        let statuses = svn::scoped_status(root, batch).await?;
+        if let Some(unsafe_path) = statuses.values().find(|status| {
+            status.switched
+                || status.history
+                || status.status_code == "conflicted"
+                || status.prop_status == "conflicted"
+        }) {
+            return Err(format!(
+                "Resolve the SVN state before cleaning: {}",
+                unsafe_path.path
+            ));
+        }
+        // Check the entire batch before deleting its first file.
+        for path in batch {
             if statuses
-                .iter()
-                .any(|s| !["unversioned", "ignored"].contains(&s.status_code.as_str()))
+                .get(path)
+                .is_some_and(|s| !matches!(s.status_code.as_str(), "unversioned" | "ignored"))
             {
-                return Err(format!("Path became versioned; retained: {}", node.path));
-            }
-            if node.directory {
-                // Never recursive delete: retain anything created after preview.
-                fs::remove_dir(&full)
-                    .map_err(|e| format!("Directory retained {}: {e}", node.path))?;
-            } else {
-                if Some(stash::hash_file(&full)?) != node.hash {
-                    return Err(format!("File changed; retained: {}", node.path));
-                }
-                fs::remove_file(&full).map_err(|e| format!("File retained {}: {e}", node.path))?;
+                return Err(format!("Path became versioned; retained: {path}"));
             }
         }
-        outcome.completed_paths.push(node.path.clone());
+        for path in batch {
+            let node = &plan.nodes[plan
+                .nodes
+                .binary_search_by(|node| node.path.cmp(path))
+                .map_err(|_| "Cleanup target no longer in plan")?];
+            let full = child(Path::new(root), path)?;
+            if full.try_exists().map_err(|error| error.to_string())? {
+                if node.directory {
+                    // Never recursive delete: retain anything created after preview.
+                    fs::remove_dir(&full)
+                        .map_err(|error| format!("Directory retained {path}: {error}"))?;
+                } else {
+                    if Some(stash::hash_file(&full)?) != node.hash {
+                        return Err(format!("File changed; retained: {path}"));
+                    }
+                    fs::remove_file(&full)
+                        .map_err(|error| format!("File retained {path}: {error}"))?;
+                }
+            }
+            outcome.completed_paths.push(path.clone());
+        }
     }
     Ok(())
 }
+
 #[tauri::command]
 pub async fn preview_workspace_discard(
     path: String,

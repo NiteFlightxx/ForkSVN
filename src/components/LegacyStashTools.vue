@@ -319,8 +319,8 @@ import {
   readUnversionedFiles,
   restoreUnversionedFiles,
   svnApplyPatch,
-  svnDiff,
 } from '@/api/svn'
+import { workspaceDiffSelection } from '@/api/workflows'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useWorkflowStore } from '@/stores/workflows'
 import { useStashStore } from '@/stores/stash'
@@ -403,13 +403,9 @@ const openCreateDialog = async () => {
   unversionedPreview.value = []
   loadingDiffs.value = true
   try {
-    const [parsed, preview] = await Promise.all([
-      Promise.all(
-        stashableFiles.value.map(async (file) => {
-          const result = await svnDiff(workspacePath, file.path)
-          return parseUnifiedDiff(file.path, result.diff)
-        })
-      ),
+    const files = stashableFiles.value.map(file => file.path)
+    const [diffs, preview] = await Promise.all([
+      files.length ? workspaceDiffSelection(workspacePath, files) : Promise.resolve({} as Record<string, string>),
       unversionedFiles.value.length
         ? readUnversionedFiles(
             workspacePath,
@@ -418,7 +414,9 @@ const openCreateDialog = async () => {
         : Promise.resolve([]),
     ])
     if (workspaceStore.currentPath !== workspacePath || !createDialogVisible.value) return
-    diffFiles.value = parsed.filter((file): file is StashFile => file !== null)
+    diffFiles.value = files
+      .map(file => parseUnifiedDiff(file, diffs[file] || ''))
+      .filter((file): file is StashFile => file !== null)
     unversionedPreview.value = preview
     selectAllHunks()
     selectedUnversioned.value = unversionedFiles.value.map((file) => file.path)

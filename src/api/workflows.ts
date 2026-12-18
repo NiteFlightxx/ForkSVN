@@ -23,9 +23,19 @@ export const historyMergePreview = (path: string, source: string, revisions: num
 export const repositoryExecute = (planId: string) => invoke<Outcome>('repository_execute', { planId })
 export const repositoryUndo = (operationId: string) => invoke<Outcome>('repository_undo', { operationId })
 export const repositoryConflicts = (path: string) => invoke<Conflict[]>('repository_conflicts', { path })
+export const workspaceDiffSelection = (path: string, files: string[]) =>
+  invoke<Record<string, string>>('workspace_diff_selection', { path, files })
 export const repositoryConflictDetail = (path: string, file: string) => invoke<ConflictDetail>('repository_conflict_detail', { path, file })
+export const repositoryConflictDetails = (path: string, files: string[]) =>
+  invoke<{ identity: Identity; conflicts: Conflict[]; missing: string[]; failures: Record<string, string> }>(
+    'repository_conflict_details', { path, files }
+  )
 export const conflictChildren = (path: string, file: string, side: 'local' | 'incoming') => invoke<ConflictChildren>('conflict_children', { path, file, side })
 export const repositoryResolve = (path: string, file: string, strategy: string, expectedUrl: string) => invoke<Outcome>('repository_resolve', { path, file, strategy, expectedUrl })
+export const repositoryResolveSelected = (path: string, files: string[], strategy: string, expectedUrl: string) =>
+  invoke<{ resolved: string[]; failures: Record<string, string>; status: WorkspaceStatusPatch | null }>(
+    'repository_resolve_selected', { path, files, strategy, expectedUrl }
+  )
 export interface TreeResolutionPreview {
   mode: 'delete' | 'restore' | 'restoreReplacement' | 'manual' | 'moved' | 'unknown' | 'mergeDelete'
   revision: number
@@ -48,6 +58,10 @@ export interface TreeResolutionResult {
 }
 export const previewTreeResolution = (workspace: string, file: string) =>
   invoke<TreeResolutionPreview>('preview_tree_resolution', { workspace, file })
+export const previewTreeResolutions = (workspace: string, files: string[]) =>
+  invoke<{ file: string; preview: TreeResolutionPreview | null; error: string | null }[]>(
+    'preview_tree_resolutions', { workspace, files }
+  )
 export const executeTreeResolution = (
   workspace: string,
   selections: { file: string; fingerprint: string; keep: string[] }[]

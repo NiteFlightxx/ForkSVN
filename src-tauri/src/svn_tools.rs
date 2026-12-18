@@ -500,9 +500,26 @@ async fn execute(
                     }
                 }
             }
-            for target in targets {
-                file_actions::owned_in(workspace, identity, target).await?;
-            }
+            let root = fs::canonicalize(&identity.root).map_err(|e| e.to_string())?;
+            let prefix = workspace
+                .strip_prefix(root)
+                .map_err(|_| "Outside working copy")?;
+            let targets = targets
+                .into_iter()
+                .map(|target| {
+                    if target == "." {
+                        let relative = prefix.to_string_lossy().replace('\\', "/");
+                        return Ok(if relative.is_empty() {
+                            ".".into()
+                        } else {
+                            relative
+                        });
+                    }
+                    w::safe_child(workspace, target)?;
+                    Ok(prefix.join(target).to_string_lossy().replace('\\', "/"))
+                })
+                .collect::<w::Result<Vec<_>>>()?;
+            svn::scoped_status(&identity.root, &targets).await?;
             svn::apply_patch(path, &patch, reverse)
                 .await
                 .map_err(|error| error.to_string())

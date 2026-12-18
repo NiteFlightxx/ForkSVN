@@ -41,6 +41,8 @@ pub struct Manifest {
     pub warning: Option<String>,
     pub nodes: Vec<Node>,
     #[serde(default)]
+    complete_deletions: bool,
+    #[serde(default)]
     pub legacy: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,27 +198,6 @@ pub(crate) fn parse_properties(xml: &str) -> Result<BTreeMap<String, String>> {
     }
     Ok(values)
 }
-pub(crate) async fn properties(
-    root: &str,
-    path: &str,
-    base: bool,
-) -> Result<BTreeMap<String, String>> {
-    let target = w::target(path);
-    let args = if base {
-        vec![
-            "proplist",
-            "--xml",
-            "--verbose",
-            "-r",
-            "BASE",
-            "--",
-            &target,
-        ]
-    } else {
-        vec!["proplist", "--xml", "--verbose", "--", &target]
-    };
-    parse_properties(&w::run(root, &args).await?)
-}
 pub(crate) async fn batch_properties(
     root: &str,
     paths: &[String],
@@ -235,67 +216,60 @@ pub(crate) async fn batch_properties(
     }
     Ok(result)
 }
-async fn existing_properties(root: &str, path: &str) -> Result<Option<BTreeMap<String, String>>> {
-    let xml = w::run(
-        root,
-        &[
-            "status",
-            "--xml",
-            "--verbose",
-            "--depth",
-            "empty",
-            "--",
-            &w::target(path),
-        ],
-    )
-    .await?;
-    let status = svn::parse_status_xml(&xml).map_err(|e| e.to_string())?;
-    if status.iter().any(|s| {
-        [
-            "normal",
-            "modified",
-            "added",
-            "deleted",
-            "missing",
-            "replaced",
-            "conflicted",
-        ]
-        .contains(&s.status_code.as_str())
-    }) {
-        Ok(Some(properties(root, path, false).await?))
-    } else {
-        Ok(None)
-    }
-}
-async fn set_properties(
+async fn restore_properties(
     root: &str,
-    path: &str,
-    desired: &BTreeMap<String, String>,
-    temp: &Path,
+    dir: &Path,
+    manifest: &Manifest,
+    states: &BTreeMap<String, TargetState>,
+    added: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<()> {
-    let current = properties(root, path, false).await?;
-    let target = w::target(path);
-    for key in current.keys().filter(|key| !desired.contains_key(*key)) {
-        w::run(root, &["propdel", key, "--", &target]).await?;
-    }
-    for (key, value) in desired {
-        if current.get(key) == Some(value) {
-            continue;
+    let mut removed = BTreeMap::<&str, Vec<String>>::new();
+    let mut changed = BTreeMap::<(&str, &str), Vec<String>>::new();
+    let empty = BTreeMap::new();
+    for node in manifest
+        .nodes
+        .iter()
+        .filter(|node| !matches!(node.status.as_str(), "unversioned" | "deleted"))
+    {
+        let current = added
+            .get(&node.path)
+            .or(states[&node.path].props.as_ref())
+            .unwrap_or(&empty);
+        for key in current
+            .keys()
+            .filter(|key| !node.properties.contains_key(*key))
+        {
+            removed.entry(key).or_default().push(node.path.clone());
         }
-        let bytes = BASE64.decode(value).map_err(|e| e.to_string())?;
-        let file = temp.join(format!("property-{}", w::id()));
-        fs::write(&file, bytes).map_err(|e| e.to_string())?;
-        let result = w::run(
-            root,
-            &[
-                "propset",
-                key,
-                "--file",
-                &file.to_string_lossy(),
-                "--",
-                &target,
-            ],
-        )
+        for (key, value) in node
+            .properties
+            .iter()
+            .filter(|(key, value)| current.get(*key) != Some(*value))
+        {
+            changed
+                .entry((key, value))
+                .or_default()
+                .push(node.path.clone());
+        }
+    }
+    // Remove obsolete properties first, for example a binary MIME type that
+    // would prevent an ensuing svn:eol-style change.
+    for (key, paths) in removed {
+        for batch in svn::target_batches(&paths) {
+            svn::run_targets(root, &["propdel", key], batch).await?;
+        }
+    }
+    for ((key, value), paths) in changed {
+        let bytes = BASE64.decode(value).map_err(|error| error.to_string())?;
+        let file = dir.join(format!("property-{}", w::id()));
+        fs::write(&file, bytes).map_err(|error| error.to_string())?;
+        let result = async {
+            let value_file = file.to_string_lossy();
+            for batch in svn::target_batches(&paths) {
+                svn::run_targets(root, &["propset", key, "--file", &value_file], batch).await?;
+            }
+            Ok::<_, String>(())
+        }
         .await;
         let _ = fs::remove_file(file);
         result?;
@@ -355,28 +329,76 @@ struct Selection {
     metadata: BTreeMap<String, crate::SvnInfo>,
 }
 
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(end, _)| &path[..end])
+}
+
 async fn candidates(info: &Identity, files: &[String]) -> Result<Selection> {
     let root = Path::new(&info.root);
-    let statuses = w::local_status(&info.root, false).await?;
+    let mut statuses: BTreeMap<_, _> = w::local_status(&info.root, false)
+        .await?
+        .into_iter()
+        .map(|s| (s.path.clone(), s))
+        .collect();
     if statuses
-        .iter()
+        .values()
         .any(|s| s.status_code == "conflicted" || s.prop_status == "conflicted" || s.switched)
     {
         return Err("Resolve conflicts and switched subtrees before creating a stash".into());
     }
-    let by_path: BTreeMap<_, _> = statuses.iter().map(|s| (s.path.clone(), s)).collect();
+    // Plain status can report a scheduled directory deletion as one row.
+    // Capture the BASE state of its descendants before reverting the deletion.
+    let selected: BTreeSet<_> = files.iter().map(String::as_str).collect();
+    let deleted: BTreeSet<_> = statuses
+        .values()
+        .filter(|s| s.status_code == "deleted")
+        .map(|s| s.path.as_str())
+        .collect();
+    let deletion_scope: Vec<_> = deleted
+        .iter()
+        .filter(|path| !ancestors(path).any(|parent| deleted.contains(parent)))
+        .filter(|path| {
+            selected.contains(**path)
+                || ancestors(path).any(|parent| selected.contains(parent))
+                || files
+                    .iter()
+                    .any(|file| ancestors(file).any(|parent| parent == **path))
+        })
+        .map(|path| (*path).to_string())
+        .collect();
+    for status in svn::query_status(
+        &info.root,
+        &deletion_scope,
+        "infinity",
+        &["--verbose", "--no-ignore"],
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    {
+        if status.status_code != "deleted"
+            || status.history
+            || status.switched
+            || status.prop_status == "conflicted"
+        {
+            return Err(format!(
+                "Unsupported item under a stashed deletion: {}",
+                status.path
+            ));
+        }
+        statuses.insert(status.path.clone(), status);
+    }
     let mut matched = BTreeMap::new();
     let mut ancestor_checks = BTreeSet::new();
     for selected in files {
         w::safe_child(root, selected)?;
         let prefix = format!("{selected}/");
-        let children = by_path
+        let children = statuses
             .range(prefix.clone()..)
             .take_while(|(p, _)| p.starts_with(&prefix));
-        let exact = by_path.get(selected).copied();
+        let exact = statuses.get(selected);
         let mut entries = exact
             .into_iter()
-            .chain(children.map(|(_, status)| *status))
+            .chain(children.map(|(_, status)| status))
             .peekable();
         if entries.peek().is_none() {
             return Err(format!("No changes found: {selected}"));
@@ -410,9 +432,8 @@ async fn candidates(info: &Identity, files: &[String]) -> Result<Selection> {
             matched.insert(status.path.clone(), status);
         }
     }
-    for path in ancestor_checks {
-        w::ensure_owned(&info.root, path).await?;
-    }
+    let ancestors: Vec<_> = ancestor_checks.into_iter().map(str::to_owned).collect();
+    svn::scoped_status(&info.root, &ancestors).await?;
     let versioned: Vec<_> = matched
         .values()
         .filter(|s| s.status_code != "unversioned")
@@ -437,7 +458,7 @@ async fn candidates(info: &Identity, files: &[String]) -> Result<Selection> {
         }
     }
     // A directory deletion/addition is indivisible. Reject partial child selection.
-    for entry in &statuses {
+    for entry in statuses.values() {
         if matches!(entry.status_code.as_str(), "added" | "deleted")
             && !result.contains_key(&entry.path)
         {
@@ -501,6 +522,59 @@ fn verify(dir: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+async fn capture_bases(
+    dir: &Path,
+    root: &str,
+    selected: &[Candidate],
+) -> Result<BTreeMap<String, (String, String)>> {
+    let base_files: Vec<_> = selected
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            (!node.directory && !matches!(node.status.as_str(), "unversioned" | "added"))
+                .then(|| (index, node.path.clone()))
+        })
+        .collect();
+    let mut snapshots = BTreeMap::new();
+    for batch in base_files.chunks(4) {
+        w::progress("stash-base", &batch[0].1, 0, base_files.len());
+        // Export applies SVN's BASE translation (including EOL and keywords).
+        // Keep the independent local reads bounded on slow drives.
+        let mut exports = tokio::task::JoinSet::new();
+        for (index, path) in batch {
+            let name = format!("{index}-base");
+            let output = blob(dir, &name)?;
+            let root = root.to_string();
+            let path = path.clone();
+            exports.spawn(async move {
+                w::run(
+                    &root,
+                    &[
+                        "export",
+                        "-r",
+                        "BASE",
+                        "--",
+                        &w::target(&path),
+                        &output.to_string_lossy(),
+                    ],
+                )
+                .await?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&output)
+                    .and_then(|file| file.sync_all())
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>((path, (name, hash_file(&output)?)))
+            });
+        }
+        while let Some(result) = exports.join_next().await {
+            let (path, snapshot) = result.map_err(|error| error.to_string())??;
+            snapshots.insert(path, snapshot);
+        }
+    }
+    Ok(snapshots)
+}
+
 pub async fn create(
     data: &Path,
     path: &str,
@@ -546,11 +620,13 @@ pub async fn create(
         phase: "capturing".into(),
         warning: None,
         nodes: Vec::new(),
+        complete_deletions: true,
         legacy: None,
     };
     let dir = directory(data, &manifest.id)?;
     fs::create_dir_all(dir.join("payload")).map_err(|e| e.to_string())?;
     save(&dir, &manifest)?;
+    let mut base_snapshots = capture_bases(&dir, &info.root, &selected).await?;
     let total = selected.len();
     for (index, entry) in selected.into_iter().enumerate() {
         w::progress("capturing", &entry.path, index, total);
@@ -582,27 +658,8 @@ pub async fn create(
                 node.working_hash = Some(copy_file(&full, &blob(&dir, &name)?)?);
                 node.working = Some(name);
             }
-            if !["unversioned", "added"].contains(&node.status.as_str()) {
-                let name = format!("{index}-base");
-                let base = blob(&dir, &name)?;
-                w::run(
-                    &info.root,
-                    &[
-                        "export",
-                        "-r",
-                        "BASE",
-                        "--",
-                        &w::target(&node.path),
-                        &base.to_string_lossy(),
-                    ],
-                )
-                .await?;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(&base)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|e| e.to_string())?;
-                node.base_hash = Some(hash_file(&base)?);
+            if let Some((name, hash)) = base_snapshots.remove(&node.path) {
+                node.base_hash = Some(hash);
                 node.base = Some(name);
             }
         }
@@ -614,6 +671,7 @@ pub async fn create(
     save(&dir, &manifest)?;
     // Never clear a file that changed while its snapshot was being captured.
     let removal = remove_saved(&dir, &mut manifest, &files).await;
+    let _ = svn::invalidate_status(Path::new(path));
     if let Err(error) = removal {
         manifest.phase = "partial".into();
         manifest.warning = Some(error);
@@ -668,20 +726,30 @@ async fn remove_saved(dir: &Path, manifest: &mut Manifest, roots: &[String]) -> 
     }
     manifest.phase = "removing".into();
     save(dir, manifest)?;
-    // Only revert nodes captured above, including changes selected through a parent.
+    // Added/deleted directories already represent a validated subtree.
+    // Ordinary directory property changes still use depth empty.
+    let structural: BTreeSet<_> = manifest
+        .nodes
+        .iter()
+        .filter(|n| n.directory && matches!(n.status.as_str(), "added" | "deleted"))
+        .map(|n| n.path.as_str())
+        .collect();
+    let mut shallow = Vec::new();
+    let mut recursive = Vec::new();
     for node in manifest.nodes.iter().filter(|n| n.status != "unversioned") {
-        w::progress("removing", &node.path, 0, roots.len());
-        {
-            let depth = if node.directory && ["added", "deleted"].contains(&node.status.as_str()) {
-                "infinity"
-            } else {
-                "empty"
-            };
-            w::run(
-                &info.root,
-                &["revert", "--depth", depth, "--", &w::target(&node.path)],
-            )
-            .await?;
+        if ancestors(&node.path).any(|parent| structural.contains(parent)) {
+            continue;
+        }
+        if structural.contains(node.path.as_str()) {
+            recursive.push(node.path.clone());
+        } else {
+            shallow.push(node.path.clone());
+        }
+    }
+    for (paths, depth) in [(&recursive, "infinity"), (&shallow, "empty")] {
+        for batch in svn::target_batches(paths) {
+            w::progress("removing", &batch[0], 0, roots.len());
+            svn::run_targets(&info.root, &["revert", "--depth", depth], batch).await?;
         }
     }
     for node in manifest.nodes.iter().rev() {
@@ -722,7 +790,13 @@ pub async fn asset_stash_create(
 pub async fn asset_stash_list(app: tauri::AppHandle, path: String) -> Result<Vec<Manifest>> {
     let identity = w::identity(&path).await?;
     let data = w::data_dir(&app)?;
-    let root = store(&data);
+    tokio::task::spawn_blocking(move || list(&data, &identity))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn list(data: &Path, identity: &Identity) -> Result<Vec<Manifest>> {
+    let root = store(data);
     if !root.exists() {
         return Ok(Vec::new());
     }
@@ -730,7 +804,7 @@ pub async fn asset_stash_list(app: tauri::AppHandle, path: String) -> Result<Vec
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.path().join("manifest.json").is_file() {
-            let record = read(&data, &entry.file_name().to_string_lossy())?;
+            let record = read(data, &entry.file_name().to_string_lossy())?;
             let legacy_here = record.legacy.is_some()
                 && fs::canonicalize(&record.identity.root).ok()
                     == fs::canonicalize(&identity.root).ok();
@@ -752,110 +826,235 @@ async fn validate_target(manifest: &Manifest, path: &str) -> Result<Identity> {
     }
     Ok(now)
 }
+#[derive(PartialEq, Eq)]
+struct TargetState {
+    exists: bool,
+    schedule: String,
+    revision: Option<u64>,
+    hash: Option<String>,
+    props: Option<BTreeMap<String, String>>,
+}
+
+async fn target_states(
+    manifest: &Manifest,
+    info: &Identity,
+) -> Result<BTreeMap<String, TargetState>> {
+    let root = Path::new(&info.root);
+    let mut scope = BTreeSet::from([".".to_string()]);
+    for node in &manifest.nodes {
+        let full = w::safe_child(root, &node.path)?;
+        // Explicit status can enter a nested checkout.
+        for parent in full.ancestors().take_while(|parent| *parent != root) {
+            if parent.join(".svn").exists() || parent.join(".git").exists() {
+                return Err(format!("Nested or external working copy: {}", node.path));
+            }
+        }
+        scope.insert(node.path.clone());
+        scope.extend(ancestors(&node.path).map(str::to_owned));
+    }
+    let mut statuses: BTreeMap<_, _> = svn::query_status(
+        &info.root,
+        &scope.into_iter().collect::<Vec<_>>(),
+        "empty",
+        &["--verbose"],
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .into_iter()
+    .map(|s| (s.path.clone(), s))
+    .collect();
+    let selected: BTreeSet<_> = manifest
+        .nodes
+        .iter()
+        .map(|node| node.path.as_str())
+        .collect();
+    let deleted_dirs: BTreeMap<_, _> = manifest
+        .nodes
+        .iter()
+        .filter(|node| node.directory && node.status == "deleted")
+        .map(|node| (node.path.as_str(), node.revision))
+        .collect();
+    let recursive: Vec<_> = deleted_dirs
+        .keys()
+        .filter(|path| !ancestors(path).any(|parent| deleted_dirs.contains_key(parent)))
+        .map(|path| (*path).to_owned())
+        .collect();
+    let mut implicit = BTreeMap::new();
+    // SVN can silently delete ignored files together with their directory.
+    // Old manifests could omit descendants. Back them up only if SVN shows
+    // a clean node at or before the BASE recorded for that directory.
+    for status in svn::query_status(
+        &info.root,
+        &recursive,
+        "infinity",
+        &["--verbose", "--no-ignore"],
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    {
+        if !selected.contains(status.path.as_str()) {
+            let revision = ancestors(&status.path)
+                .filter_map(|parent| deleted_dirs.get(parent))
+                .last();
+            let Some(&revision) = revision.filter(|_| {
+                !manifest.complete_deletions
+                    && matches!(status.status_code.as_str(), "normal" | "deleted")
+                    && status.prop_status != "modified"
+            }) else {
+                return Err(format!(
+                    "Uncaptured item under a stashed deletion: {}",
+                    status.path
+                ));
+            };
+            implicit.insert(status.path.clone(), revision);
+        }
+        statuses.insert(status.path.clone(), status);
+    }
+
+    let mut tracked = Vec::new();
+    for status in statuses.values() {
+        if status.history
+            || status.switched
+            || status.prop_status == "conflicted"
+            || matches!(
+                status.status_code.as_str(),
+                "conflicted" | "external" | "obstructed" | "replaced"
+            )
+        {
+            return Err(format!("Unsupported target state: {}", status.path));
+        }
+        if matches!(
+            status.status_code.as_str(),
+            "normal" | "modified" | "added" | "deleted" | "missing"
+        ) {
+            tracked.push(status.path.clone());
+        }
+    }
+    let metadata = svn::owned_node_infos(&info.root, &tracked).await?;
+    if metadata.get(".").is_none_or(|root| root.url != info.url) {
+        return Err("Working-copy branch changed during stash inspection".into());
+    }
+
+    let mut result = BTreeMap::new();
+    let nodes = manifest
+        .nodes
+        .iter()
+        .map(|node| (&node.path, Some(node)))
+        .chain(implicit.keys().map(|path| (path, None)));
+    for (path, node) in nodes {
+        let full = w::safe_child(root, path)?;
+        let exists = full.try_exists().map_err(|error| error.to_string())?;
+        let meta = metadata.get(path);
+        let directory = node
+            .map(|n| n.directory)
+            .or_else(|| meta.map(|m| m.node_kind == "dir"))
+            .ok_or_else(|| format!("SVN info missing: {path}"))?;
+        if (exists && full.is_dir() != directory)
+            || meta.is_some_and(|meta| (meta.node_kind == "dir") != directory)
+        {
+            return Err(format!("Node kind changed: {path}"));
+        }
+        let state = statuses
+            .get(path)
+            .map(|s| s.status_code.as_str())
+            .unwrap_or("none");
+        let compatible = if let Some(node) = node {
+            match node.status.as_str() {
+                "unversioned" => meta.is_none() && (!exists || state == "unversioned"),
+                "added" => matches!(state, "unversioned" | "added") || (!exists && meta.is_none()),
+                "deleted" => matches!(
+                    state,
+                    "normal" | "none" | "modified" | "deleted" | "missing"
+                ),
+                _ => meta.is_some() && matches!(state, "normal" | "modified"),
+            }
+        } else {
+            meta.is_some_and(|m| m.revision > 0 && m.revision <= implicit[path])
+                && (state != "deleted" || !exists)
+        };
+        if !compatible {
+            return Err(format!(
+                "Target SVN schedule or BASE changed: {path} ({state})"
+            ));
+        }
+        result.insert(
+            path.clone(),
+            TargetState {
+                exists,
+                schedule: state.into(),
+                revision: meta.map(|meta| meta.revision),
+                hash: if exists && !directory {
+                    Some(hash_file(&full)?)
+                } else {
+                    None
+                },
+                props: None,
+            },
+        );
+    }
+    let props_paths: Vec<_> = result
+        .iter()
+        .filter(|(_, state)| state.exists && state.revision.is_some())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut properties = batch_properties(&info.root, &props_paths, false).await?;
+    for (path, state) in &mut result {
+        if state.exists && state.revision.is_some() {
+            state.props = Some(properties.remove(path).unwrap_or_default());
+        }
+    }
+    Ok(result)
+}
+
+fn target_collisions(
+    manifest: &Manifest,
+    states: &BTreeMap<String, TargetState>,
+) -> Result<Vec<Collision>> {
+    let mut result = Vec::new();
+    let empty = BTreeMap::new();
+    for node in &manifest.nodes {
+        let state = &states[&node.path];
+        let current_props = state.props.as_ref().unwrap_or(&empty);
+        let current_hash = if node.directory {
+            if !state.exists
+                || current_props == &node.base_properties
+                || current_props == &node.properties
+            {
+                continue;
+            }
+            w::digest(&serde_json::to_vec(current_props).map_err(|error| error.to_string())?)
+        } else {
+            let already = state.hash == node.working_hash
+                && (node.status == "unversioned" || current_props == &node.properties);
+            let baseline = state.hash == node.base_hash
+                && (matches!(node.status.as_str(), "unversioned" | "added")
+                    || current_props == &node.base_properties);
+            if already || baseline {
+                continue;
+            }
+            w::digest(
+                &serde_json::to_vec(&(&state.hash, current_props))
+                    .map_err(|error| error.to_string())?,
+            )
+        };
+        result.push(Collision {
+            path: node.path.clone(),
+            current_hash: Some(current_hash),
+        });
+    }
+    Ok(result)
+}
+
 pub async fn collisions(
     dir: &Path,
     manifest: &Manifest,
     info: &Identity,
 ) -> Result<Vec<Collision>> {
     verify(dir, manifest)?;
-    let status = w::local_status(&info.root, true).await?;
-    let mut result = Vec::new();
-    for node in &manifest.nodes {
-        w::ensure_owned(&info.root, &node.path).await?;
-        let full = w::safe_child(Path::new(&info.root), &node.path)?;
-        if full.is_dir() != node.directory && full.exists() {
-            return Err(format!("Node kind changed: {}", node.path));
-        }
-        if node.directory {
-            if full.exists() {
-                let current = existing_properties(&info.root, &node.path)
-                    .await?
-                    .unwrap_or_default();
-                if current != node.base_properties && current != node.properties {
-                    result.push(Collision {
-                        path: node.path.clone(),
-                        current_hash: Some(w::digest(
-                            &serde_json::to_vec(&current).map_err(|e| e.to_string())?,
-                        )),
-                    });
-                }
-            }
-            continue;
-        }
-        let current_hash = if full.exists() {
-            Some(hash_file(&full)?)
-        } else {
-            None
-        };
-        let current_props = if full.exists() {
-            existing_properties(&info.root, &node.path)
-                .await?
-                .unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        };
-        let already = current_hash == node.working_hash
-            && (node.status == "unversioned" || current_props == node.properties);
-        let baseline = current_hash == node.base_hash
-            && (node.status == "unversioned"
-                || node.status == "added"
-                || current_props == node.base_properties);
-        if !already && !baseline {
-            result.push(Collision {
-                path: node.path.clone(),
-                current_hash: Some(w::digest(
-                    &serde_json::to_vec(&(&current_hash, &current_props))
-                        .map_err(|e| e.to_string())?,
-                )),
-            });
-        }
-    }
-    for entry in status.iter().filter(|s| {
-        s.history || s.switched || s.status_code == "conflicted" || s.prop_status == "conflicted"
-    }) {
-        if manifest
-            .nodes
-            .iter()
-            .any(|n| n.path == entry.path || n.path.starts_with(&format!("{}/", entry.path)))
-        {
-            return Err(format!("Unsupported target state: {}", entry.path));
-        }
-    }
-    for node in &manifest.nodes {
-        let full = w::safe_child(Path::new(&info.root), &node.path)?;
-        let xml = w::run(
-            &info.root,
-            &[
-                "status",
-                "--xml",
-                "--verbose",
-                "--depth",
-                "empty",
-                "--",
-                &w::target(&node.path),
-            ],
-        )
-        .await?;
-        let exact = svn::parse_status_xml(&xml).map_err(|e| e.to_string())?;
-        let state = exact
-            .first()
-            .map(|s| s.status_code.as_str())
-            .unwrap_or("none");
-        let compatible = match node.status.as_str() {
-            "unversioned" => !full.exists() || state == "unversioned",
-            "added" => !full.exists() || ["unversioned", "added"].contains(&state),
-            "deleted" => ["normal", "none", "modified", "deleted", "missing"].contains(&state),
-            _ => ["normal", "none", "modified"].contains(&state),
-        };
-        if !compatible {
-            return Err(format!(
-                "Target SVN schedule changed: {} ({state})",
-                node.path
-            ));
-        }
-    }
-    Ok(result)
+    let states = target_states(manifest, info).await?;
+    target_collisions(manifest, &states)
 }
+
 #[tauri::command]
 pub async fn asset_stash_check(
     app: tauri::AppHandle,
@@ -882,19 +1081,24 @@ pub async fn apply(
     overwrite: &[Collision],
 ) -> Result<Manifest> {
     let dir = directory(data, id)?;
-    let mut manifest = read(data, id)?;
     let _stash_guard = w::acquire_key(format!("stash:{}", dir.display()))?;
+    let mut manifest = read(data, id)?;
     if manifest.legacy.is_some() {
         return apply_legacy(&dir, manifest, path, pop).await;
     }
     let info = validate_target(&manifest, path).await?;
-    let _guard = w::acquire(&info.root).await?;
-    let pending = collisions(&dir, &manifest, &info).await?;
-    if pending.iter().any(|c| {
-        !overwrite
-            .iter()
-            .any(|d| d.path == c.path && d.current_hash == c.current_hash)
-    }) {
+    let _guard = w::acquire_identity(&info)?;
+    verify(&dir, &manifest)?;
+    let states = target_states(&manifest, &info).await?;
+    let pending = target_collisions(&manifest, &states)?;
+    let approved: BTreeMap<_, _> = overwrite
+        .iter()
+        .map(|c| (&c.path, &c.current_hash))
+        .collect();
+    if pending
+        .iter()
+        .any(|c| approved.get(&c.path) != Some(&&c.current_hash))
+    {
         return Err(format!(
             "Review changed targets before overwriting: {}",
             pending
@@ -904,59 +1108,44 @@ pub async fn apply(
                 .join(", ")
         ));
     }
+
     let recovery = dir.join("recovery").join(w::id());
     fs::create_dir_all(&recovery).map_err(|e| e.to_string())?;
-    // Back up every existing affected file before the first mutation, not only conflicts.
+    let root = Path::new(&info.root);
     let mut before = Vec::new();
-    for (index, node) in manifest.nodes.iter().enumerate() {
-        w::progress("restoring", &node.path, index, manifest.nodes.len());
-        let full = w::safe_child(Path::new(&info.root), &node.path)?;
-        let hash = if full.is_file() {
-            Some(copy_file(&full, &recovery.join(index.to_string()))?)
-        } else {
-            None
-        };
-        let props = if full.exists() {
-            existing_properties(&info.root, &node.path).await?
-        } else {
-            None
-        };
-        before.push((node.path.clone(), hash, props));
+    let selected: BTreeSet<_> = manifest.nodes.iter().map(|node| &node.path).collect();
+    let backup_paths = manifest
+        .nodes
+        .iter()
+        .map(|node| &node.path)
+        .chain(states.keys().filter(|path| !selected.contains(path)));
+    for (index, path) in backup_paths.enumerate() {
+        let state = &states[path];
+        w::progress("stash-backup", path, index, states.len());
+        if let Some(expected) = &state.hash {
+            let full = w::safe_child(root, path)?;
+            if copy_file(&full, &recovery.join(index.to_string()))? != *expected {
+                return Err(format!("Target changed while backing up: {path}"));
+            }
+        }
+        before.push((path, &state.hash, &state.props));
     }
     w::atomic_json(
         &recovery.join("manifest.json"),
         &serde_json::json!({"identity":info,"nodes":manifest.nodes,"before":before,"overwrite":overwrite}),
     )?;
-    for (path, expected, props) in &before {
-        let full = w::safe_child(Path::new(&info.root), path)?;
-        let now = if full.is_file() {
-            Some(hash_file(&full)?)
-        } else {
-            None
-        };
-        if now != *expected {
-            return Err(format!("Target changed while backing up: {path}"));
-        }
-        if let Some(props) = props {
-            if properties(&info.root, path, false).await? != *props {
-                return Err(format!("Properties changed while backing up: {path}"));
-            }
-        }
-    }
-    let rechecked = collisions(&dir, &manifest, &info).await?;
-    if serde_json::to_vec(&rechecked).map_err(|e| e.to_string())?
-        != serde_json::to_vec(&pending).map_err(|e| e.to_string())?
-    {
+    // Recheck every target under the writer gate, including schedules and
+    // properties that may have changed while copying the recovery payloads.
+    if target_states(&manifest, &info).await? != states {
         return Err("Target changed during backup; review overwrite decisions again".into());
     }
     manifest.phase = "restoring".into();
     manifest.warning = None;
     save(&dir, &manifest)?;
-    let result = restore(&dir, &manifest, &info).await;
+    let result = restore(&dir, &manifest, &info, &states).await;
+    let _ = svn::invalidate_status(Path::new(path));
     match result {
-        Ok(()) => {
-            manifest.phase = if pop { "popped" } else { "complete" }.into();
-        }
+        Ok(()) => manifest.phase = if pop { "popped" } else { "complete" }.into(),
         Err(error) => {
             manifest.phase = "partial".into();
             manifest.warning = Some(error);
@@ -965,104 +1154,122 @@ pub async fn apply(
     save(&dir, &manifest)?;
     Ok(manifest)
 }
-async fn restore(dir: &Path, manifest: &Manifest, info: &Identity) -> Result<()> {
+
+async fn restore(
+    dir: &Path,
+    manifest: &Manifest,
+    info: &Identity,
+    states: &BTreeMap<String, TargetState>,
+) -> Result<()> {
+    let root = Path::new(&info.root);
+    let mut additions = Vec::new();
+    let mut deletions = Vec::new();
+    let mut properties_paths = Vec::new();
     for (index, node) in manifest.nodes.iter().enumerate() {
-        let full = w::safe_child(Path::new(&info.root), &node.path)?;
+        let state = &states[&node.path];
+        w::progress("restoring", &node.path, index, manifest.nodes.len());
+        let full = w::safe_child(root, &node.path)?;
         if node.directory && node.status != "deleted" {
             fs::create_dir_all(&full).map_err(|e| e.to_string())?;
         }
-        if let Some(name) = &node.working {
-            // Stage beside the destination. Renaming avoids partially overwriting an asset.
+        if let Some(name) = node
+            .working
+            .as_ref()
+            .filter(|_| state.hash != node.working_hash)
+        {
+            // Stage beside the destination so a failed copy cannot truncate it.
             let parent = full.parent().ok_or("Missing file parent")?;
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let source = blob(dir, name)?;
             let temporary = parent.join(format!(".orcasvn-{}", w::id()));
-            copy_file(&blob(dir, name)?, &temporary)?;
-            if let Err(e) = fs::rename(&temporary, &full) {
+            let result = (|| {
+                let digest = copy_file(&source, &temporary)?;
+                if node.working_hash.as_ref() != Some(&digest) {
+                    return Err(format!("Damaged stash data: {}", node.path));
+                }
+                fs::rename(&temporary, &full).map_err(|error| {
+                    format!("Cannot replace {} (close its editor): {error}", node.path)
+                })
+            })();
+            if result.is_err() {
                 let _ = fs::remove_file(&temporary);
-                return Err(format!(
-                    "Cannot replace {} (close its editor): {e}",
-                    node.path
-                ));
             }
+            result?;
         }
-        if node.status == "added" {
-            let status = w::run(
-                &info.root,
-                &[
-                    "status",
-                    "--xml",
-                    "--depth",
-                    "empty",
-                    "--",
-                    &w::target(&node.path),
-                ],
-            )
-            .await?;
-            if svn::parse_status_xml(&status)
-                .map_err(|e| e.to_string())?
-                .iter()
-                .any(|s| s.status_code == "unversioned")
-            {
-                w::run(
-                    &info.root,
-                    &["add", "--depth", "empty", "--", &w::target(&node.path)],
-                )
-                .await?;
+        match node.status.as_str() {
+            "unversioned" => {}
+            "deleted" => {
+                if !matches!(state.schedule.as_str(), "none" | "deleted") {
+                    deletions.push(node.path.clone());
+                }
             }
-        }
-        if node.status != "unversioned" && node.status != "deleted" {
-            set_properties(&info.root, &node.path, &node.properties, dir).await?;
+            _ => {
+                if node.status == "added" && state.schedule != "added" {
+                    additions.push(node.path.clone());
+                }
+                properties_paths.push(node.path.clone());
+            }
         }
         w::atomic_json(
             &dir.join("journal.json"),
             &serde_json::json!({"phase":"restoring","lastIndex":index,"lastPath":node.path}),
         )?;
     }
-    for node in manifest
+
+    // Schedule parents before children. Do not recurse into any unstashed files.
+    additions.sort_unstable();
+    for batch in svn::target_batches(&additions) {
+        svn::run_targets(&info.root, &["add", "--depth", "empty"], batch).await?;
+    }
+    let added_props = batch_properties(&info.root, &additions, false).await?;
+    restore_properties(&info.root, dir, manifest, states, &added_props).await?;
+
+    deletions.sort_unstable_by(|a, b| b.cmp(a));
+    for batch in svn::target_batches(&deletions) {
+        svn::run_targets(&info.root, &["delete"], batch).await?;
+    }
+    let mut verified_props = batch_properties(&info.root, &properties_paths, false).await?;
+    let scheduled: Vec<_> = manifest
         .nodes
         .iter()
-        .rev()
-        .filter(|n| n.status == "deleted")
-    {
-        let statuses = w::run(
-            &info.root,
-            &[
-                "status",
-                "--xml",
-                "--depth",
-                "empty",
-                "--",
-                &w::target(&node.path),
-            ],
-        )
-        .await?;
-        if !svn::parse_status_xml(&statuses)
-            .map_err(|e| e.to_string())?
-            .iter()
-            .any(|s| s.status_code == "deleted")
-        {
-            w::run(&info.root, &["delete", "--", &w::target(&node.path)]).await?;
-        }
-    }
+        .filter(|node| matches!(node.status.as_str(), "added" | "deleted"))
+        .map(|node| node.path.clone())
+        .collect();
+    let status: BTreeMap<_, _> = svn::query_status(&info.root, &scheduled, "empty", &["--verbose"])
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|s| (s.path, s.status_code))
+        .collect();
     for node in &manifest.nodes {
-        let full = w::safe_child(Path::new(&info.root), &node.path)?;
+        let before = &states[&node.path];
+        let full = w::safe_child(root, &node.path)?;
         if let Some(hash) = &node.working_hash {
             if hash_file(&full)? != *hash {
                 return Err(format!("Restore verification failed: {}", node.path));
             }
         }
-        if node.status == "deleted" && full.exists() {
+        if node.status == "deleted" && full.try_exists().map_err(|error| error.to_string())? {
             return Err(format!("Deletion verification failed: {}", node.path));
         }
-        if node.status != "unversioned"
-            && node.status != "deleted"
-            && properties(&info.root, &node.path, false).await? != node.properties
+        let already_absent = node.status == "deleted"
+            && before.schedule == "none"
+            && status.get(&node.path).is_none_or(|state| state == "none");
+        if matches!(node.status.as_str(), "added" | "deleted")
+            && !already_absent
+            && status.get(&node.path) != Some(&node.status)
+        {
+            return Err(format!("SVN schedule verification failed: {}", node.path));
+        }
+        if !matches!(node.status.as_str(), "unversioned" | "deleted")
+            && verified_props.remove(&node.path).unwrap_or_default() != node.properties
         {
             return Err(format!("Property verification failed: {}", node.path));
         }
     }
     Ok(())
 }
+
 #[tauri::command]
 pub async fn asset_stash_apply(
     app: tauri::AppHandle,
@@ -1076,16 +1283,18 @@ pub async fn asset_stash_apply(
 #[tauri::command]
 pub async fn asset_stash_delete(app: tauri::AppHandle, id: String) -> Result<()> {
     let data = w::data_dir(&app)?;
-    tokio::task::spawn_blocking(move || {
-        let dir = directory(&data, &id)?;
-        let _guard = w::acquire_key(format!("stash:{}", dir.display()))?;
-        let mut manifest = read(&data, &id)?;
-        // Retain recovery materials. Explicit deletion removes the record from the active list.
-        manifest.phase = "deleted".into();
-        save(&dir, &manifest)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    tokio::task::spawn_blocking(move || delete_record(&data, &id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn delete_record(data: &Path, id: &str) -> Result<()> {
+    let dir = directory(data, id)?;
+    let _guard = w::acquire_key(format!("stash:{}", dir.display()))?;
+    let mut manifest = read(data, id)?;
+    // Retain recovery materials. Explicit deletion removes the record from the active list.
+    manifest.phase = "deleted".into();
+    save(&dir, &manifest)
 }
 #[tauri::command]
 pub async fn asset_stash_export(
@@ -1157,10 +1366,20 @@ pub struct Preview {
     size: u64,
 }
 #[tauri::command]
-pub fn asset_stash_preview(app: tauri::AppHandle, id: String, file: String) -> Result<Preview> {
+pub async fn asset_stash_preview(
+    app: tauri::AppHandle,
+    id: String,
+    file: String,
+) -> Result<Preview> {
     let data = w::data_dir(&app)?;
-    let manifest = read(&data, &id)?;
-    let dir = directory(&data, &id)?;
+    tokio::task::spawn_blocking(move || preview(&data, &id, file))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn preview(data: &Path, id: &str, file: String) -> Result<Preview> {
+    let manifest = read(data, id)?;
+    let dir = directory(data, id)?;
     let node = manifest
         .nodes
         .iter()
@@ -1207,7 +1426,7 @@ pub fn migrate_legacy(data: &Path, records: Vec<serde_json::Value>) -> Result<Ve
                 return Err("Legacy stash ID collision; original data retained".into());
             }
         } else {
-            let manifest = Manifest { version: 2, id, name: record.get("name").and_then(|v| v.as_str()).unwrap_or("Legacy stash").into(), created_at: record.get("createdAt").and_then(|v| v.as_str()).unwrap_or("").into(), identity: Identity { root: original_path.into(), uuid: String::new(), url: String::new(), repository_root: String::new(), revision: 0, depth: String::new() }, phase: "complete".into(), warning: Some("Legacy record: source branch and base revisions were not recorded. Confirm the original branch before restoring.".into()), nodes: Vec::new(), legacy: Some(record.clone()) };
+            let manifest = Manifest { version: 2, id, name: record.get("name").and_then(|v| v.as_str()).unwrap_or("Legacy stash").into(), created_at: record.get("createdAt").and_then(|v| v.as_str()).unwrap_or("").into(), identity: Identity { root: original_path.into(), uuid: String::new(), url: String::new(), repository_root: String::new(), revision: 0, depth: String::new() }, phase: "complete".into(), warning: Some("Legacy record: source branch and base revisions were not recorded. Confirm the original branch before restoring.".into()), nodes: Vec::new(), complete_deletions: false, legacy: Some(record.clone()) };
             save(&dir, &manifest)?;
             if read(data, &manifest.id)?.legacy.as_ref() != Some(&record) {
                 return Err("Legacy migration verification failed".into());
@@ -1313,4 +1532,84 @@ async fn apply_legacy(
     }
     save(dir, &manifest)?;
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow_tests::{runtime, Fixture};
+
+    #[test]
+    fn stash_library_round_trip_batches_restoration_and_retains_recovery() {
+        let f = Fixture::new();
+        let root = f.root();
+        let data = f.temp.join("data");
+        let files: Vec<_> = (0..24).map(|i| format!("restore @ {i}.txt")).collect();
+        for path in &files {
+            fs::write(root.join(path), "original\n").unwrap();
+        }
+        let file_targets: Vec<_> = files.iter().map(|path| w::target(path)).collect();
+        let mut args = vec!["add", "--"];
+        args.extend(file_targets.iter().map(String::as_str));
+        f.svn(Some(&f.dev), &args);
+        f.svn(Some(&f.dev), &["commit", "-m", "tracked restore fixture"]);
+        for path in &files {
+            fs::write(root.join(path), "stashed modification\n").unwrap();
+        }
+        fs::write(root.join("text.txt"), "preserve elsewhere\n").unwrap();
+        let export_dir = f.temp.join("bundle");
+        fs::create_dir(&export_dir).unwrap();
+        runtime().block_on(async {
+            let info = w::identity(&f.dev).await.unwrap();
+            let record = create(&data, &f.dev, "source", &files, &info.url)
+                .await
+                .unwrap();
+            assert_eq!(record.phase, "complete", "{record:?}");
+            let bundle = export(&data, &record.id, &export_dir).unwrap();
+            let imported = import(&data, Path::new(&bundle)).unwrap();
+            assert_eq!(list(&data, &info).unwrap().len(), 2);
+            let contents = preview(&data, &imported.id, files[0].clone()).unwrap();
+            assert_eq!(contents.base.as_deref(), Some("original\n"));
+            assert_eq!(contents.working.as_deref(), Some("stashed modification\n"));
+            let dir = directory(&data, &imported.id).unwrap();
+            svn::capture_commands(&f.dev);
+            let approvals = collisions(&dir, &imported, &info).await.unwrap();
+            assert!(approvals.is_empty());
+            let commands = svn::take_commands(&f.dev);
+            assert_eq!(commands.len(), 3, "{commands:?}");
+            assert!(commands
+                .iter()
+                .find(|args| args[0] == "status")
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "empty"));
+            svn::capture_commands(&f.dev);
+            let result = apply(&data, &f.dev, &imported.id, true, &approvals)
+                .await
+                .unwrap();
+            let commands = svn::take_commands(&f.dev);
+            assert_eq!(result.phase, "popped", "{result:?}");
+            assert_eq!(commands.len(), 8, "{commands:?}");
+            for file in &files {
+                assert_eq!(
+                    fs::read(root.join(file)).unwrap(),
+                    b"stashed modification\n"
+                );
+            }
+            assert_eq!(
+                fs::read(root.join("text.txt")).unwrap(),
+                b"preserve elsewhere\n"
+            );
+            let recovery = fs::read_dir(dir.join("recovery"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read(recovery.join("0")).unwrap(), b"original\n");
+            delete_record(&data, &record.id).unwrap();
+            assert_eq!(read(&data, &record.id).unwrap().phase, "deleted");
+            assert_eq!(read(&data, &imported.id).unwrap().phase, "popped");
+        });
+    }
 }

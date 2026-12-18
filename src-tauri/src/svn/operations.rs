@@ -206,7 +206,7 @@ fn resolve_workspace_file_path(workspace: &str, file: &str) -> Result<PathBuf, S
     Ok(canonical_file)
 }
 
-fn build_unversioned_file_diff(file: &str, content: &str) -> String {
+pub(crate) fn build_unversioned_file_diff(file: &str, content: &str) -> String {
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let has_trailing_newline = normalized.ends_with('\n');
     let mut lines: Vec<&str> = normalized.split('\n').collect();

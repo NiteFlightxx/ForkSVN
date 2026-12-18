@@ -1,6 +1,8 @@
 //! A selected commit validates once under the writer gate, then refreshes only
 //! affected paths. Whole-working-copy commits retain their explicit legacy API.
-use super::{execute_svn, executor::SvnError, info, parse_status_xml, StatusPatch};
+#[cfg(test)]
+use super::targets::only_absent_target_errors;
+use super::{execute_svn, executor::SvnError, info, targets::query_status, StatusPatch};
 use crate::{workflows as w, SvnInfo, SvnStatus};
 use serde::Serialize;
 use std::{
@@ -74,29 +76,6 @@ fn top_roots(roots: BTreeSet<String>) -> Vec<String> {
         .cloned()
         .collect()
 }
-fn only_absent_target_errors(output: &str) -> bool {
-    let codes: Vec<_> = output
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("svn: "))
-        .map(|line| {
-            // SVN can prefix warnings with "warning:" before the numeric code.
-            line.split(':')
-                .map(str::trim)
-                .find(|part| {
-                    part.len() == 7
-                        && matches!(part.as_bytes()[0], b'W' | b'E')
-                        && part.as_bytes()[1..].iter().all(u8::is_ascii_digit)
-                })
-                .unwrap_or("")
-        })
-        .collect();
-    codes
-        .iter()
-        .any(|code| matches!(*code, "W155010" | "E155010"))
-        && codes
-            .iter()
-            .all(|code| matches!(*code, "W155010" | "E155010" | "E200009"))
-}
 fn validate_paths(root: &str, files: &[String]) -> Result<Vec<String>, SvnError> {
     if files.is_empty() {
         return Err(invalid("显式文件列表不能为空"));
@@ -126,70 +105,11 @@ async fn query(
     depth: &str,
     verbose: bool,
 ) -> Result<Vec<SvnStatus>, SvnError> {
-    let mut entries = Vec::new();
-    let mut next = 0;
-    while next < paths.len() {
-        let start = next;
-        let mut bytes = 0;
-        while next < paths.len()
-            && next - start < 64
-            && (next == start || bytes + paths[next].len() < 8000)
-        {
-            bytes += paths[next].len() + 4;
-            next += 1;
-        }
-        let mut args: Vec<String> = ["status", "--xml", "--ignore-externals", "--depth", depth]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        if verbose {
-            args.push("--verbose".into());
-        }
-        args.push("--".into());
-        args.extend(paths[start..next].iter().map(|p| w::target(p)));
-        let refs: Vec<_> = args.iter().map(String::as_str).collect();
-        let output = match execute_svn(&refs, Some(root)).await {
-            Ok(output) => output,
-            Err(SvnError::CommandFailed(output)) if only_absent_target_errors(&output) => {
-                // A missing scheduled addition may disappear after svn delete.
-                let a = output
-                    .find("<status>")
-                    .ok_or_else(|| invalid(output.clone()))?;
-                let b = output[a..]
-                    .find("</status>")
-                    .ok_or_else(|| invalid(output.clone()))?;
-                output[a..a + b + 9].into()
-            }
-            Err(error) => return Err(error),
-        };
-        // Explicit file-external targets can survive --ignore-externals. They
-        // belong to a different source and must not join a selected commit.
-        let mut reader = quick_xml::Reader::from_str(&output);
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e))
-                    if e.name().as_ref() == b"wc-status" =>
-                {
-                    if e.attributes()
-                        .flatten()
-                        .any(|a| a.key.as_ref() == b"file-external" && a.value.as_ref() == b"true")
-                    {
-                        return Err(invalid(
-                            "File externals cannot be included in a selected commit",
-                        ));
-                    }
-                }
-                Ok(quick_xml::events::Event::Eof) => break,
-                Err(error) => return Err(SvnError::ParseError(error.to_string())),
-                _ => {}
-            }
-        }
-        entries.extend(parse_status_xml(&output)?);
-    }
-    Ok(entries)
+    let options: &[&str] = if verbose { &["--verbose"] } else { &[] };
+    query_status(root, paths, depth, options).await
 }
 
-pub(super) async fn selection_status(
+pub(crate) async fn selection_status(
     root: &str,
     files: &[String],
 ) -> Result<Vec<SvnStatus>, SvnError> {
@@ -208,32 +128,33 @@ pub(super) async fn selection_status(
     }
     // Status may collapse an absent directory. Local info still enumerates its
     // BASE children so an atomic deletion cannot consume deselected files.
-    for path in recursive
+    let missing: Vec<_> = recursive
         .iter()
         .filter(|p| entries.get(*p).is_some_and(|s| s.status_code == "missing"))
         .cloned()
-        .collect::<Vec<_>>()
+        .collect();
+    let mut children = BTreeSet::new();
+    for batch in super::target_batches(&missing) {
+        let targets: Vec<_> = batch.iter().map(|file| w::target(file)).collect();
+        let mut args = vec!["info", "--xml", "--depth", "infinity", "--"];
+        args.extend(targets.iter().map(String::as_str));
+        let xml = execute_svn(&args, Some(root)).await?;
+        children.extend(
+            super::parser::parse_info_paths_xml(&xml)?
+                .into_iter()
+                .map(|path| normalize(&path))
+                .filter(|path| !entries.contains_key(path)),
+        );
+    }
+    for child in query(
+        root,
+        &children.into_iter().collect::<Vec<_>>(),
+        "empty",
+        true,
+    )
+    .await?
     {
-        let xml = execute_svn(
-            &[
-                "info",
-                "--xml",
-                "--depth",
-                "infinity",
-                "--",
-                &w::target(&path),
-            ],
-            Some(root),
-        )
-        .await?;
-        let children: Vec<_> = super::parser::parse_info_paths_xml(&xml)?
-            .into_iter()
-            .map(|p| normalize(&p))
-            .filter(|p| !entries.contains_key(p))
-            .collect();
-        for child in query(root, &children, "empty", true).await? {
-            entries.insert(child.path.clone(), child);
-        }
+        entries.insert(child.path.clone(), child);
     }
     Ok(entries.into_values().collect())
 }

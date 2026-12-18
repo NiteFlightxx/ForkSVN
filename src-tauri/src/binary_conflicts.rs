@@ -62,11 +62,12 @@ fn module_resolution(root: &Path, full: &Path, conflict: &w::Conflict) -> w::Res
     Ok("mine-full")
 }
 
-async fn automatic_resolution(
+fn automatic_resolution(
     info: &w::Identity,
     conflict: &w::Conflict,
     side: ResolutionSide,
-) -> w::Result<Option<(&'static str, String)>> {
+    properties: &str,
+) -> w::Result<Option<&'static str>> {
     if !conflict.summary.as_ref().is_some_and(|s| {
         s.node_kind == "file"
             && ["normal", "add", "replace"].contains(&s.schedule.as_str())
@@ -86,21 +87,10 @@ async fn automatic_resolution(
     if !full.is_file() {
         return Ok(None);
     }
-    let xml = w::run(
-        &info.root,
-        &[
-            "proplist",
-            "--xml",
-            "--verbose",
-            "--",
-            &w::target(&conflict.path),
-        ],
-    )
-    .await?;
     let modules = full
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("modules"));
-    if !modules && !is_binary(&full, &xml)? {
+    if !modules && !is_binary(&full, properties)? {
         return Ok(None);
     }
 
@@ -126,7 +116,7 @@ async fn automatic_resolution(
             "theirs-full"
         }
     };
-    Ok(Some((strategy, xml)))
+    Ok(Some(strategy))
 }
 
 fn is_binary(full: &Path, properties: &str) -> w::Result<bool> {
@@ -234,17 +224,38 @@ pub(crate) async fn resolve_batch(
     }
     let targets: Vec<_> = candidates.keys().map(|file| w::target(file)).collect();
     let before = exact_status(&info.root, &targets).await?;
-    let mut prepared = BTreeMap::new();
-    for (relative, (file, selected)) in &candidates {
-        let Some(entry) = before.get(relative).filter(|entry| {
+    let entries: Vec<_> = candidates
+        .keys()
+        .filter_map(|file| before.get(file))
+        .filter(|entry| {
             entry.status_code == "conflicted"
                 && entry.prop_status != "conflicted"
                 && !entry.switched
-        }) else {
+        })
+        .cloned()
+        .collect();
+    let mut conflicts = w::inspect_conflicts(&info, &entries, false).await;
+    let property_paths: Vec<_> = conflicts
+        .iter()
+        .filter_map(|(path, result)| {
+            result
+                .as_ref()
+                .ok()
+                .filter(|conflict| conflict.kind == "content")
+                .map(|_| path.clone())
+        })
+        .collect();
+    let mut properties = w::conflict_properties(&info.root, &property_paths).await;
+    let mut prepared = BTreeMap::new();
+    for (relative, (file, selected)) in &candidates {
+        let Some(current) = conflicts.remove(relative) else {
             continue;
         };
         let prepare = async {
-            let current = w::inspect_conflict(&info, entry, false).await?;
+            let current = current?;
+            if current.kind != "content" {
+                return Ok(None);
+            }
             let mut target_url = w::valid_url(expected_url)?;
             target_url
                 .path_segments_mut()
@@ -254,8 +265,10 @@ pub(crate) async fn resolve_batch(
             if w::field(&current.details, "url") != target_url.as_str() {
                 return Ok(None);
             }
-            let Some((strategy, properties)) =
-                automatic_resolution(&info, &current, *selected).await?
+            let properties = properties
+                .remove(relative)
+                .ok_or("Missing conflict properties")??;
+            let Some(strategy) = automatic_resolution(&info, &current, *selected, &properties)?
             else {
                 return Ok(None);
             };

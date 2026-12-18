@@ -240,16 +240,82 @@ pub async fn ignore_workspace_item(
     ignore(&path, &file, by_extension, &expected_url).await
 }
 
+pub(crate) async fn versioned_diff(path: &str, files: &[String]) -> w::Result<String> {
+    // Local BASE-to-working diff takes literal paths. SVN on Windows can
+    // strip whitespace before an @ in this mode, so anchor those paths explicitly.
+    let (explicit, targets): (Vec<_>, Vec<_>) = files.iter().partition(|file| {
+        file.as_bytes()
+            .windows(2)
+            .any(|pair| pair[0].is_ascii_whitespace() && pair[1] == b'@')
+    });
+    let mut output = String::new();
+    if !targets.is_empty() {
+        let mut args = vec!["diff", "--depth", "empty", "--"];
+        args.extend(targets.into_iter().map(String::as_str));
+        output = w::run(path, &args).await?;
+    }
+    for file in explicit {
+        let old = format!("{file}@BASE");
+        let new = w::target(file);
+        output.push_str(
+            &w::run(
+                path,
+                &["diff", "--depth", "empty", "--old", &old, "--new", &new],
+            )
+            .await?,
+        );
+    }
+    Ok(output)
+}
+
+#[tauri::command]
+pub async fn workspace_diff_selection(
+    path: String,
+    files: Vec<String>,
+) -> w::Result<std::collections::BTreeMap<String, String>> {
+    let identity = w::identity(&path).await?;
+    let workspace = fs::canonicalize(&path).map_err(|error| error.to_string())?;
+    let root = fs::canonicalize(&identity.root).map_err(|error| error.to_string())?;
+    let prefix = workspace
+        .strip_prefix(root)
+        .map_err(|_| "Outside working copy")?;
+    let targets = files
+        .iter()
+        .map(|file| {
+            child(&workspace, file)?;
+            let relative = prefix.join(file).to_string_lossy().replace('\\', "/");
+            Ok(relative.strip_suffix("/.").unwrap_or(&relative).to_owned())
+        })
+        .collect::<w::Result<Vec<_>>>()?;
+    svn::scoped_status(&identity.root, &targets).await?;
+    let mut result = std::collections::BTreeMap::new();
+    for batch in svn::target_batches(&files) {
+        let diff = versioned_diff(&path, batch).await?;
+        let mut current = None;
+        for line in diff.split_inclusive('\n') {
+            if let Some(file) = line.strip_prefix("Index: ") {
+                let file = file.trim_end_matches(['\r', '\n']).replace('\\', "/");
+                current = Some(result.entry(file).or_insert_with(String::new));
+            }
+            if let Some(text) = &mut current {
+                text.push_str(line);
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub async fn export_patch(
     path: &str,
     files: &[String],
     destination: &Path,
     expected_url: &str,
 ) -> w::Result<()> {
-    let _guard = w::acquire(path).await?;
-    let current = w::run(path, &["info", "--xml", "--", "."]).await?;
-    if svn::parse_info_xml(&current)
-        .map_err(|e| e.to_string())?
+    let identity = w::identity(path).await?;
+    let _guard = w::acquire_identity(&identity)?;
+    if svn::info(path)
+        .await
+        .map_err(|error| error.to_string())?
         .url
         != expected_url
     {
@@ -265,14 +331,41 @@ pub async fn export_patch(
     {
         return Err("Choose a .patch or .diff filename".into());
     }
+    let workspace = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let root = fs::canonicalize(&identity.root).map_err(|e| e.to_string())?;
+    let prefix = workspace
+        .strip_prefix(root)
+        .map_err(|_| "Outside working copy")?;
+    let paths = files
+        .iter()
+        .map(|file| {
+            child(&workspace, file)?;
+            let relative = prefix.join(file).to_string_lossy().replace('\\', "/");
+            Ok(relative.strip_suffix("/.").unwrap_or(&relative).to_owned())
+        })
+        .collect::<w::Result<Vec<_>>>()?;
+    let statuses = svn::scoped_status(&identity.root, &paths).await?;
     let mut patch = String::new();
-    for (index, file) in files.iter().enumerate() {
-        let full = owned(path, file).await?;
-        if binary_hint(&full)? {
+    let mut tracked = Vec::new();
+    let append = |patch: &mut String, text: &str| -> w::Result<()> {
+        if text.contains("Cannot display:") || text.contains('\0') {
+            return Err("The selection includes binary changes; use a complete file stash".into());
+        }
+        if patch.len().saturating_add(text.len()) > 64 * 1024 * 1024 {
             return Err(
-                "Binary asset contents cannot be stored in a text patch; use a complete file stash"
-                    .into(),
+                "Patch exceeds 64 MiB; export a smaller selection or use a complete stash".into(),
             );
+        }
+        patch.push_str(text);
+        Ok(())
+    };
+    for (file, relative) in files.iter().zip(&paths) {
+        let full = child(&workspace, file)?;
+        let unversioned = statuses
+            .get(relative)
+            .is_some_and(|s| s.status_code == "unversioned");
+        if full.is_dir() && unversioned {
+            return Err("Use a complete file stash for unversioned directories".into());
         }
         if full.is_file() {
             let mut bytes = Vec::new();
@@ -281,54 +374,24 @@ pub async fn export_patch(
                 .take(64 * 1024 * 1024 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|e| e.to_string())?;
-            if bytes.len() > 64 * 1024 * 1024
-                || bytes.contains(&0)
-                || std::str::from_utf8(&bytes).is_err()
-            {
+            if bytes.len() > 64 * 1024 * 1024 || bytes.contains(&0) {
                 return Err(
                     "Use a complete file stash for binary, non-UTF-8 or very large files".into(),
                 );
             }
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                "Use a complete file stash for binary, non-UTF-8 or very large files"
+            })?;
+            if unversioned {
+                append(&mut patch, &svn::build_unversioned_file_diff(file, text))?;
+                continue;
+            }
         }
-        let xml = w::run(
-            path,
-            &[
-                "status",
-                "--xml",
-                "--depth",
-                "empty",
-                "--",
-                &w::target(file),
-            ],
-        )
-        .await?;
-        let statuses = svn::parse_status_xml(&xml).map_err(|e| e.to_string())?;
-        if full.is_dir() && statuses.iter().any(|s| s.status_code == "unversioned") {
-            return Err("Use a complete file stash for unversioned directories".into());
-        }
-        w::progress("patch-export", file, index, files.len());
-        let text = if statuses.iter().any(|s| s.status_code == "unversioned") {
-            svn::diff(path, file, None, None)
-                .await
-                .map_err(|e| e.to_string())?
-                .diff
-        } else {
-            let diff_target = if file.contains('@') {
-                format!("{file}@")
-            } else {
-                file.clone()
-            };
-            w::run(path, &["diff", "--depth", "empty", "--", &diff_target]).await?
-        };
-        if text.contains("Cannot display:") || text.contains('\0') {
-            return Err("The selection includes binary changes; use a complete file stash".into());
-        }
-        patch.push_str(&text);
-        if patch.len() > 64 * 1024 * 1024 {
-            return Err(
-                "Patch exceeds 64 MiB; export a smaller selection or use a complete stash".into(),
-            );
-        }
+        tracked.push(file.clone());
+    }
+    for batch in svn::target_batches(&tracked) {
+        w::progress("patch-export", &batch[0], 0, tracked.len());
+        append(&mut patch, &versioned_diff(path, batch).await?)?;
     }
     if patch.trim().is_empty() {
         return Err("There are no text changes to export".into());

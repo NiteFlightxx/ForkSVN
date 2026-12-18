@@ -4,7 +4,7 @@ use quick_xml::{events::Event, Reader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -1053,20 +1053,35 @@ pub async fn undo(data: &Path, operation_id: &str) -> Result<Outcome> {
     atomic_json(&file, &journal)?;
     let result: Result<String> = async {
         let mut output = String::new();
+        let mut shallow = Vec::new();
+        let mut recursive: Vec<String> = Vec::new();
         for change in &changes {
-            let depth =
-                if change.directory && ["added", "deleted"].contains(&change.status.as_str()) {
-                    "infinity"
-                } else {
-                    "empty"
-                };
-            output.push_str(
-                &run(
-                    &plan.identity.root,
-                    &["revert", "--depth", depth, "--", &target(&change.path)],
-                )
-                .await?,
-            );
+            if change.directory && matches!(change.status.as_str(), "added" | "deleted") {
+                if !recursive.iter().any(|parent| {
+                    change
+                        .path
+                        .strip_prefix(parent)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                }) {
+                    recursive.push(change.path.clone());
+                }
+            } else {
+                shallow.push(change.path.clone());
+            }
+        }
+        shallow.retain(|path| {
+            !recursive.iter().any(|root| {
+                path.strip_prefix(root)
+                    .is_some_and(|tail| tail.starts_with('/'))
+            })
+        });
+        for (paths, depth) in [(&recursive, "infinity"), (&shallow, "empty")] {
+            for batch in svn::target_batches(paths) {
+                output.push_str(
+                    &svn::run_targets(&plan.identity.root, &["revert", "--depth", depth], batch)
+                        .await?,
+                );
+            }
         }
         for change in changes.iter().rev().filter(|c| c.status == "added") {
             let full = safe_child(Path::new(&plan.identity.root), &change.path)?;
@@ -1144,14 +1159,24 @@ pub struct ConflictVersion {
 #[tauri::command]
 pub async fn repository_conflicts(path: String) -> Result<Vec<Conflict>> {
     let info = identity(&path).await?;
-    let mut result = Vec::new();
-    for entry in local_status(&info.root, false).await? {
-        if entry.status_code != "conflicted" && entry.prop_status != "conflicted" {
-            continue;
-        }
-        result.push(read_conflict(&info, &entry).await?);
-    }
-    Ok(result)
+    let entries: Vec<_> = local_status(&info.root, false)
+        .await?
+        .into_iter()
+        .filter(is_conflicted)
+        .collect();
+    let mut details = inspect_conflicts(&info, &entries, true).await;
+    entries
+        .iter()
+        .map(|entry| {
+            details
+                .remove(&entry.path)
+                .unwrap_or_else(|| Err("Missing conflict details".into()))
+        })
+        .collect()
+}
+
+fn is_conflicted(entry: &crate::SvnStatus) -> bool {
+    entry.status_code == "conflicted" || entry.prop_status == "conflicted"
 }
 
 #[derive(Debug, Serialize)]
@@ -1159,6 +1184,71 @@ pub async fn repository_conflicts(path: String) -> Result<Vec<Conflict>> {
 pub struct ConflictDetail {
     pub identity: Identity,
     pub conflict: Option<Conflict>,
+}
+
+#[derive(Serialize)]
+pub struct ConflictDetails {
+    pub identity: Identity,
+    pub conflicts: Vec<Conflict>,
+    pub missing: Vec<String>,
+    pub failures: BTreeMap<String, String>,
+}
+
+#[tauri::command]
+pub async fn repository_conflict_details(
+    path: String,
+    files: Vec<String>,
+) -> Result<ConflictDetails> {
+    let info = identity(&path).await?;
+    let workspace = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    let root = fs::canonicalize(&info.root).map_err(|error| error.to_string())?;
+    let prefix = workspace
+        .strip_prefix(root)
+        .map_err(|_| "Outside working copy")?;
+    let mut requested = BTreeMap::new();
+    let mut failures = BTreeMap::new();
+    for file in files {
+        let relative = if file == "." {
+            if prefix.as_os_str().is_empty() {
+                ".".into()
+            } else {
+                prefix.to_string_lossy().replace('\\', "/")
+            }
+        } else {
+            if let Err(error) = safe_child(&workspace, &file) {
+                failures.insert(file, error);
+                continue;
+            }
+            prefix.join(&file).to_string_lossy().replace('\\', "/")
+        };
+        requested.insert(relative, file);
+    }
+    let paths: Vec<_> = requested.keys().cloned().collect();
+    let statuses = svn::scoped_status(&info.root, &paths).await?;
+    let entries: Vec<_> = paths
+        .iter()
+        .filter_map(|file| statuses.get(file))
+        .filter(|entry| is_conflicted(entry))
+        .cloned()
+        .collect();
+    let mut missing = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut details = inspect_conflicts(&info, &entries, true).await;
+    for (relative, file) in requested {
+        match details.remove(&relative) {
+            Some(Ok(conflict)) => conflicts.push(conflict),
+            Some(Err(error)) => {
+                failures.insert(file, error);
+            }
+            None => missing.push(file),
+        }
+    }
+    Ok(ConflictDetails {
+        identity: info,
+        conflicts,
+        missing,
+        failures,
+    })
 }
 
 /// Read just the selected node. Navigating the conflict view must not scan the
@@ -1220,14 +1310,72 @@ pub(crate) async fn inspect_conflict(
     preview_text: bool,
 ) -> Result<Conflict> {
     let xml = run(&info.root, &["info", "--xml", "--", &target(&entry.path)]).await?;
-    if !preview_text {
-        let owner = field(&xml, "wcroot-abspath");
-        if owner.is_empty()
-            || fs::canonicalize(owner).map_err(|e| e.to_string())?
-                != fs::canonicalize(&info.root).map_err(|e| e.to_string())?
-        {
-            return Err(format!("External or nested working copy: {}", entry.path));
-        }
+    parse_conflict(info, entry, xml, preview_text)
+}
+
+pub(crate) async fn inspect_conflicts(
+    info: &Identity,
+    entries: &[crate::SvnStatus],
+    preview_text: bool,
+) -> BTreeMap<String, Result<Conflict>> {
+    let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+    let (mut documents, mut failures) =
+        svn::target_documents(&info.root, &["info", "--xml"], &paths, b"entry").await;
+    entries
+        .iter()
+        .map(|entry| {
+            let path = &entry.path;
+            let result = documents
+                .remove(path)
+                .ok_or_else(|| {
+                    failures
+                        .remove(path)
+                        .unwrap_or_else(|| format!("SVN info missing: {path}"))
+                })
+                .and_then(|xml| {
+                    parse_conflict(
+                        info,
+                        entry,
+                        format!("<?xml version=\"1.0\"?><info>{xml}</info>"),
+                        preview_text,
+                    )
+                });
+            (path.clone(), result)
+        })
+        .collect()
+}
+
+pub(crate) async fn conflict_properties(
+    root: &str,
+    paths: &[String],
+) -> BTreeMap<String, Result<String>> {
+    let (mut docs, mut failures) =
+        svn::target_documents(root, &["proplist", "--xml", "--verbose"], paths, b"target").await;
+    paths
+        .iter()
+        .map(|path| {
+            let result = match failures.remove(path) {
+                Some(error) => Err(error),
+                None => Ok(format!(
+                    "<?xml version=\"1.0\"?><properties>{}</properties>",
+                    docs.remove(path).unwrap_or_default()
+                )),
+            };
+            (path.clone(), result)
+        })
+        .collect()
+}
+
+fn parse_conflict(
+    info: &Identity,
+    entry: &crate::SvnStatus,
+    xml: String,
+    preview_text: bool,
+) -> Result<Conflict> {
+    let owner = field(&xml, "wcroot-abspath");
+    let root = fs::canonicalize(&info.root).map_err(|error| error.to_string())?;
+    if owner.is_empty() || fs::canonicalize(owner).map_err(|error| error.to_string())? != root {
+        return Err(format!("External or nested working copy: {}", entry.path));
     }
     let working = if entry.path == "." {
         PathBuf::from(&info.root)
@@ -1260,7 +1408,6 @@ pub(crate) async fn inspect_conflict(
             Path::new(&info.root).join(full)
         };
         let full = fs::canonicalize(full).map_err(|e| e.to_string())?;
-        let root = fs::canonicalize(&info.root).map_err(|e| e.to_string())?;
         let relative = full
             .strip_prefix(&root)
             .map_err(|_| "Conflict artifact outside working copy")?
@@ -1393,6 +1540,211 @@ pub async fn repository_resolve(
     expected_url: String,
 ) -> Result<Outcome> {
     resolve(&data_dir(&app)?, &path, &file, &strategy, &expected_url).await
+}
+
+#[derive(Serialize)]
+pub struct SelectedResolution {
+    pub resolved: Vec<String>,
+    pub failures: BTreeMap<String, String>,
+    pub status: Option<svn::StatusPatch>,
+}
+
+#[tauri::command]
+pub async fn repository_resolve_selected(
+    app: tauri::AppHandle,
+    path: String,
+    files: Vec<String>,
+    strategy: String,
+    expected_url: String,
+) -> Result<SelectedResolution> {
+    resolve_selected(&data_dir(&app)?, &path, &files, &strategy, &expected_url).await
+}
+
+pub(crate) async fn resolve_selected(
+    data: &Path,
+    path: &str,
+    files: &[String],
+    strategy: &str,
+    expected_url: &str,
+) -> Result<SelectedResolution> {
+    if !matches!(strategy, "working" | "mine-full" | "theirs-full") {
+        return Err("Unsupported resolution strategy".into());
+    }
+    let info = identity(path).await?;
+    let _guard = acquire_identity(&info)?;
+    if info.url != expected_url {
+        return Err("Working-copy branch changed".into());
+    }
+    let workspace = fs::canonicalize(path).map_err(|error| error.to_string())?;
+    let root = fs::canonicalize(&info.root).map_err(|error| error.to_string())?;
+    let prefix = workspace
+        .strip_prefix(root)
+        .map_err(|_| "Outside working copy")?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let workspace_url = if prefix.is_empty() {
+        info.url.clone()
+    } else {
+        svn::info(path)
+            .await
+            .map_err(|error| error.to_string())?
+            .url
+    };
+    let relative = |target: &str| -> Result<String> {
+        if prefix.is_empty() {
+            return Ok(target.to_owned());
+        }
+        if target == prefix {
+            return Ok(".".into());
+        }
+        target
+            .strip_prefix(&prefix)
+            .and_then(|tail| tail.strip_prefix('/'))
+            .map(str::to_owned)
+            .ok_or_else(|| "Selected conflict is outside this workspace".into())
+    };
+    let targets: Vec<_> = files
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for file in &targets {
+        relative(file)?;
+    }
+    let statuses = svn::scoped_status(&info.root, &targets).await?;
+    let entries: Vec<_> = targets
+        .iter()
+        .filter_map(|file| statuses.get(file))
+        .filter(|entry| is_conflicted(entry))
+        .cloned()
+        .collect();
+    let mut details = inspect_conflicts(&info, &entries, false).await;
+    let property_targets: Vec<_> = details
+        .iter()
+        .filter_map(|(path, conflict)| {
+            conflict
+                .as_ref()
+                .ok()
+                .filter(|c| c.kind == "content" || (c.kind == "property" && strategy == "working"))
+                .map(|_| path.clone())
+        })
+        .collect();
+    let mut properties = conflict_properties(&info.root, &property_targets).await;
+    let mut failures = BTreeMap::new();
+    let mut prepared = Vec::new();
+    for file in targets {
+        let result = details
+            .remove(&file)
+            .ok_or("Conflict no longer exists".to_string())
+            .and_then(|result| result);
+        let result = result.and_then(|conflict| {
+            if conflict.kind == "tree" || (conflict.kind != "content" && strategy != "working") {
+                return Err("Resolve this tree or property conflict separately".into());
+            }
+            let props = properties
+                .remove(&file)
+                .ok_or("Missing conflict properties".to_string())??;
+            resolution_backup(data, &info, &conflict, strategy, Some(&props))?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => prepared.push(file),
+            Err(error) => {
+                failures.insert(file, error);
+            }
+        }
+    }
+    if prepared.is_empty() {
+        return Ok(SelectedResolution {
+            resolved: Vec::new(),
+            failures,
+            status: None,
+        });
+    }
+    let same_source = || async {
+        let now = identity(path).await?;
+        let same_workspace = prefix.is_empty()
+            || svn::info(path).await.map_err(|e| e.to_string())?.url == workspace_url;
+        if !same_workspace || now.root != info.root || now.uuid != info.uuid || now.url != info.url
+        {
+            return Err("Working-copy branch changed during resolution".to_string());
+        }
+        Ok(())
+    };
+    same_source().await?;
+    let options = ["resolve", "--accept", strategy, "--depth", "empty"];
+    let mut command_errors = BTreeMap::new();
+    for (index, batch) in svn::target_batches(&prepared).enumerate() {
+        if index != 0 {
+            same_source().await?;
+        }
+        if let Err(error) = svn::run_targets(&info.root, &options, batch).await {
+            // SVN may stop mid-batch after resolving some paths. Retry only
+            // the unresolved targets so other selected files still get processed.
+            let remaining = svn::query_status(&info.root, batch, "empty", &[])
+                .await
+                .map_err(|e| e.to_string())?;
+            for entry in remaining.iter().filter(|entry| is_conflicted(entry)) {
+                let error = if batch.len() == 1 {
+                    Some(error.clone())
+                } else {
+                    svn::run_targets(&info.root, &options, std::slice::from_ref(&entry.path))
+                        .await
+                        .err()
+                };
+                if let Some(error) = error {
+                    command_errors.insert(entry.path.clone(), error);
+                }
+            }
+        }
+    }
+    let _ = svn::invalidate_status(&workspace);
+    let after = svn::query_status(&info.root, &prepared, "empty", &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    same_source().await?;
+    let after: BTreeMap<_, _> = after
+        .into_iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+    let mut patch = svn::StatusPatch {
+        workspace: path.into(),
+        expected_url: workspace_url,
+        paths: Vec::new(),
+        subtrees: Vec::new(),
+        entries: Vec::new(),
+    };
+    let mut resolved = Vec::new();
+    for file in prepared {
+        let local = relative(&file)?;
+        patch.paths.push(local.clone());
+        if let Some(entry) = after.get(&file) {
+            if is_conflicted(entry) {
+                failures.insert(
+                    file.clone(),
+                    command_errors
+                        .remove(&file)
+                        .unwrap_or_else(|| "Conflict is still present".into()),
+                );
+            }
+            if !matches!(entry.status_code.as_str(), "normal" | "none")
+                || matches!(entry.prop_status.as_str(), "modified" | "conflicted")
+            {
+                let mut entry = entry.clone();
+                entry.path = local;
+                patch.entries.push(entry);
+            }
+        }
+        if !failures.contains_key(&file) {
+            resolved.push(file);
+        }
+    }
+    Ok(SelectedResolution {
+        resolved,
+        failures,
+        status: Some(patch),
+    })
 }
 pub async fn resolve(
     data: &Path,
