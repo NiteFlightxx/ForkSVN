@@ -291,32 +291,61 @@ async fn collect_command_output(cmd: &mut Command) -> Result<String, SvnError> {
     }
 }
 
-async fn collect_streamed_output(cmd: &mut Command, workspace: &str) -> Result<String, SvnError> {
-    use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-    async fn drain(reader: impl AsyncRead + Unpin, workspace: String) -> std::io::Result<Vec<u8>> {
-        let mut reader = BufReader::new(reader);
-        let mut all = Vec::new();
-        let mut line = Vec::new();
-        let mut pending = Vec::new();
-        let mut last_emit = std::time::Instant::now();
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line).await? == 0 {
-                break;
+async fn drain_stream(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    mut emit: impl FnMut(&[u8]),
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::{timeout_at, Instant};
+    let mut reader = BufReader::new(reader);
+    let mut all = Vec::new();
+    let mut line = Vec::new();
+    let mut pending = Vec::new();
+    let mut flush_at = None;
+    loop {
+        // This deadline only flushes buffered output. read_until keeps any
+        // partial line in the buffer, and the child keeps running.
+        let read = reader.read_until(b'\n', &mut line);
+        if let Some(deadline) = flush_at {
+            match timeout_at(deadline, read).await {
+                Ok(result) => {
+                    result?;
+                }
+                Err(_) => {
+                    emit(&pending);
+                    pending.clear();
+                    flush_at = None;
+                    continue;
+                }
             }
+        } else {
+            read.await?;
+        }
+        if line.is_empty() {
+            break;
+        }
+        if all.is_empty() {
+            emit(&line);
+        } else {
             pending.extend_from_slice(&line);
-            if pending.len() >= 8192 || last_emit.elapsed() >= Duration::from_millis(80) {
-                crate::workflows::command_output(&workspace, &String::from_utf8_lossy(&pending));
+            if pending.len() >= 8192 || flush_at.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                emit(&pending);
                 pending.clear();
-                last_emit = std::time::Instant::now();
+                flush_at = None;
+            } else {
+                flush_at.get_or_insert_with(|| Instant::now() + Duration::from_millis(80));
             }
-            all.extend_from_slice(&line);
         }
-        if !pending.is_empty() {
-            crate::workflows::command_output(&workspace, &String::from_utf8_lossy(&pending));
-        }
-        Ok(all)
+        all.append(&mut line);
     }
+    if !pending.is_empty() {
+        emit(&pending);
+    }
+    Ok(all)
+}
+
+async fn collect_streamed_output(cmd: &mut Command, workspace: &str) -> Result<String, SvnError> {
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             SvnError::SvnNotFound
@@ -332,8 +361,14 @@ async fn collect_streamed_output(cmd: &mut Command, workspace: &str) -> Result<S
         .stderr
         .take()
         .ok_or_else(|| SvnError::CommandFailed("Missing stderr pipe".into()))?;
-    let mut out_task = tokio::spawn(drain(stdout, workspace.to_owned()));
-    let mut err_task = tokio::spawn(drain(stderr, workspace.to_owned()));
+    let stdout_workspace = workspace.to_owned();
+    let stderr_workspace = workspace.to_owned();
+    let mut out_task = tokio::spawn(drain_stream(stdout, move |text| {
+        crate::workflows::command_output(&stdout_workspace, &String::from_utf8_lossy(text));
+    }));
+    let mut err_task = tokio::spawn(drain_stream(stderr, move |text| {
+        crate::workflows::command_output(&stderr_workspace, &String::from_utf8_lossy(text));
+    }));
     let result = async {
         let status = child.wait().await?;
         let out = (&mut out_task).await.map_err(std::io::Error::other)??;
@@ -359,6 +394,40 @@ async fn collect_streamed_output(cmd: &mut Command, workspace: &str) -> Result<S
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn streaming_output_reaches_the_ui_while_svn_is_silent() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{timeout, Instant};
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut writer, reader) = tokio::io::duplex(256);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(drain_stream(reader, move |bytes| {
+                tx.send(bytes.to_vec()).unwrap();
+            }));
+            let started = Instant::now();
+            writer.write_all(b"Updating '.':\n").await.unwrap();
+            let first = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+            assert_eq!(first.as_deref(), Some(&b"Updating '.':\n"[..]));
+            let first_ms = started.elapsed().as_secs_f64() * 1000.;
+            writer.write_all(b"U    asset\npartial").await.unwrap();
+            let second = timeout(Duration::from_secs(2), rx.recv()).await.unwrap();
+            assert_eq!(second.as_deref(), Some(&b"U    asset\n"[..]));
+            println!(
+                "first_line_ms={first_ms:.1} second_line_ms={:.1} child_still_running=true",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+            assert!(!task.is_finished());
+            writer.write_all(b" line").await.unwrap();
+            drop(writer);
+            assert_eq!(
+                task.await.unwrap().unwrap(),
+                b"Updating '.':\nU    asset\npartial line"
+            );
+            assert_eq!(rx.recv().await.as_deref(), Some(&b"partial line"[..]));
+        });
+    }
 
     #[test]
     fn streaming_output_preserves_stdout_and_nonzero_stderr() {

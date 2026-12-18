@@ -9,6 +9,8 @@ mod status_cache;
 mod status_patch;
 mod status_snapshot;
 mod status_usn;
+mod targets;
+pub(crate) use targets::{owned_node_infos, run_targets, target_batches, xml_targets};
 #[cfg(any(windows, test))]
 mod status_watch;
 

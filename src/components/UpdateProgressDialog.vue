@@ -23,7 +23,7 @@
       :aria-label="$t('updateProgress.running')"
     ></progress>
     <p v-if="feedback.running" class="update-current" :title="lastLine">
-      {{ lastLine || $t('updateProgress.waiting') }}
+      {{ lastLine || $t(waitingLabel) }}
     </p>
     <p v-if="feedback.error" class="update-error" role="alert">{{ feedback.error }}</p>
     <p v-if="!feedback.running && feedback.verification === 'refreshing'" class="update-note" role="status">
@@ -48,10 +48,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { svnUpdateFeedback as feedback } from '@/composables/useSvnUpdate'
+import { useWorkflowStore } from '@/stores/workflows'
 import SvnOutputDetails from './SvnOutputDetails.vue'
 defineProps<{ canResume: boolean }>()
 const emit = defineEmits<{ review: []; retry: [] }>()
 const now = ref(Date.now())
+const flow = useWorkflowStore()
+const waitingLabel = computed(() =>
+  flow.progress?.phase === 'update-command' && flow.progress.file === feedback.workspace
+    ? 'updateProgress.waiting'
+    : 'updateProgress.checking'
+)
 let timer: ReturnType<typeof setInterval> | undefined
 const elapsed = computed(() =>
   Math.max(

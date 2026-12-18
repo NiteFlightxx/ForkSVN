@@ -217,10 +217,23 @@ pub(crate) async fn properties(
     };
     parse_properties(&w::run(root, &args).await?)
 }
-async fn node_info(root: &str, path: &str) -> Result<crate::SvnInfo> {
-    w::ensure_owned(root, path).await?;
-    let xml = w::run(root, &["info", "--xml", "--", &w::target(path)]).await?;
-    svn::parse_info_xml(&xml).map_err(|e| e.to_string())
+pub(crate) async fn batch_properties(
+    root: &str,
+    paths: &[String],
+    base: bool,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let mut result = BTreeMap::new();
+    let mut options = vec!["proplist", "--xml", "--verbose"];
+    if base {
+        options.extend(["-r", "BASE"]);
+    }
+    for group in svn::target_batches(paths) {
+        let xml = svn::run_targets(root, &options, group).await?;
+        for (path, entry) in svn::xml_targets(&xml, b"target")? {
+            result.insert(path, parse_properties(entry)?);
+        }
+    }
+    Ok(result)
 }
 async fn existing_properties(root: &str, path: &str) -> Result<Option<BTreeMap<String, String>>> {
     let xml = w::run(
@@ -337,7 +350,13 @@ fn selected_paths(info: &Identity, path: &str, files: &[String]) -> Result<Vec<S
         })
         .collect()
 }
-async fn candidates(info: &Identity, files: &[String]) -> Result<Vec<Candidate>> {
+struct Selection {
+    candidates: Vec<Candidate>,
+    metadata: BTreeMap<String, crate::SvnInfo>,
+}
+
+async fn candidates(info: &Identity, files: &[String]) -> Result<Selection> {
+    let root = Path::new(&info.root);
     let statuses = w::local_status(&info.root, false).await?;
     if statuses
         .iter()
@@ -345,71 +364,107 @@ async fn candidates(info: &Identity, files: &[String]) -> Result<Vec<Candidate>>
     {
         return Err("Resolve conflicts and switched subtrees before creating a stash".into());
     }
-    let mut result = BTreeMap::new();
+    let by_path: BTreeMap<_, _> = statuses.iter().map(|s| (s.path.clone(), s)).collect();
+    let mut matched = BTreeMap::new();
+    let mut ancestor_checks = BTreeSet::new();
     for selected in files {
-        w::safe_child(Path::new(&info.root), selected)?;
-        w::ensure_owned(&info.root, selected).await?;
-        let matches: Vec<_> = statuses
-            .iter()
-            .filter(|s| s.path == *selected || s.path.starts_with(&format!("{selected}/")))
-            .collect();
-        if matches.is_empty() {
+        w::safe_child(root, selected)?;
+        let prefix = format!("{selected}/");
+        let children = by_path
+            .range(prefix.clone()..)
+            .take_while(|(p, _)| p.starts_with(&prefix));
+        let exact = by_path.get(selected).copied();
+        let mut entries = exact
+            .into_iter()
+            .chain(children.map(|(_, status)| *status))
+            .peekable();
+        if entries.peek().is_none() {
             return Err(format!("No changes found: {selected}"));
         }
-        for entry in matches {
-            if entry.history
-                || ![
-                    "modified",
-                    "added",
-                    "deleted",
-                    "normal",
-                    "none",
-                    "unversioned",
-                ]
-                .contains(&entry.status_code.as_str())
+        // The filesystem walk rejects nested repositories in unversioned
+        // directories. Check each shared parent only once for WC ownership.
+        match exact.map(|s| s.status_code.as_str()) {
+            Some("unversioned") => {
+                if let Some((parent, _)) = selected.rsplit_once('/') {
+                    ancestor_checks.insert(parent);
+                }
+            }
+            // A directory shown in the change tree may have no status of its own.
+            None => {
+                ancestor_checks.insert(selected.as_str());
+            }
+            _ => {}
+        }
+        for status in entries {
+            if status.history
+                || !matches!(
+                    status.status_code.as_str(),
+                    "modified" | "added" | "deleted" | "normal" | "none" | "unversioned"
+                )
             {
                 return Err(format!(
                     "Unsupported stash state {}: {}",
-                    entry.status_code, entry.path
+                    status.status_code, status.path
                 ));
             }
-            let full = w::safe_child(Path::new(&info.root), &entry.path)?;
-            if entry.status_code == "unversioned" {
-                walk(Path::new(&info.root), &entry.path, &mut result)?;
-            } else {
-                let node = node_info(&info.root, &entry.path).await?;
-                result.insert(
-                    entry.path.clone(),
-                    Candidate {
-                        path: entry.path.clone(),
-                        status: entry.status_code.clone(),
-                        directory: node.node_kind == "dir",
-                        size: fs::metadata(&full).map(|m| m.len()).unwrap_or(0),
-                    },
-                );
-            }
+            matched.insert(status.path.clone(), status);
+        }
+    }
+    for path in ancestor_checks {
+        w::ensure_owned(&info.root, path).await?;
+    }
+    let versioned: Vec<_> = matched
+        .values()
+        .filter(|s| s.status_code != "unversioned")
+        .map(|s| s.path.clone())
+        .collect();
+    let metadata = svn::owned_node_infos(&info.root, &versioned).await?;
+    let mut result = BTreeMap::new();
+    for (path, entry) in matched {
+        if entry.status_code == "unversioned" {
+            walk(root, &path, &mut result)?;
+        } else {
+            let full = w::safe_child(root, &path)?;
+            result.insert(
+                path.clone(),
+                Candidate {
+                    directory: metadata[&path].node_kind == "dir",
+                    size: fs::metadata(full).map(|m| m.len()).unwrap_or(0),
+                    status: entry.status_code.clone(),
+                    path,
+                },
+            );
         }
     }
     // A directory deletion/addition is indivisible. Reject partial child selection.
     for entry in &statuses {
-        if ["added", "deleted"].contains(&entry.status_code.as_str())
-            && result
-                .keys()
-                .any(|p| p.starts_with(&format!("{}/", entry.path)))
+        if matches!(entry.status_code.as_str(), "added" | "deleted")
             && !result.contains_key(&entry.path)
         {
-            return Err(format!(
-                "Select the parent operation as well: {}",
-                entry.path
-            ));
+            let prefix = format!("{}/", entry.path);
+            if result
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(path, _)| path.starts_with(&prefix))
+            {
+                return Err(format!(
+                    "Select the parent operation as well: {}",
+                    entry.path
+                ));
+            }
         }
     }
-    Ok(result.into_values().collect())
+    Ok(Selection {
+        candidates: result.into_values().collect(),
+        metadata,
+    })
 }
+
 #[tauri::command]
 pub async fn asset_stash_candidates(path: String, files: Vec<String>) -> Result<Vec<Candidate>> {
     let info = w::identity(&path).await?;
-    candidates(&info, &selected_paths(&info, &path, &files)?).await
+    let selection = candidates(&info, &selected_paths(&info, &path, &files)?).await?;
+    Ok(selection.candidates)
 }
 
 fn save(dir: &Path, manifest: &Manifest) -> Result<()> {
@@ -457,9 +512,12 @@ pub async fn create(
     if info.url != expected_url {
         return Err("Working-copy branch changed".into());
     }
-    let _guard = w::acquire(&info.root).await?;
+    let _guard = w::acquire_identity(&info)?;
     let files = selected_paths(&info, path, files)?;
-    let selected = candidates(&info, &files).await?;
+    let Selection {
+        candidates: selected,
+        metadata,
+    } = candidates(&info, &files).await?;
     if selected.is_empty() {
         return Err("Select files to stash".into());
     }
@@ -467,6 +525,18 @@ pub async fn create(
         sum.saturating_add(n.size.saturating_mul(2))
     });
     check_space(&store(data), estimate)?;
+    let working_paths: Vec<_> = selected
+        .iter()
+        .filter(|n| !matches!(n.status.as_str(), "unversioned" | "deleted"))
+        .map(|n| n.path.clone())
+        .collect();
+    let base_paths: Vec<_> = selected
+        .iter()
+        .filter(|n| !matches!(n.status.as_str(), "unversioned" | "added"))
+        .map(|n| n.path.clone())
+        .collect();
+    let mut working_properties = batch_properties(&info.root, &working_paths, false).await?;
+    let mut base_properties = batch_properties(&info.root, &base_paths, true).await?;
     let mut manifest = Manifest {
         version: 2,
         id: w::id(),
@@ -498,15 +568,10 @@ pub async fn create(
             properties: BTreeMap::new(),
             base_properties: BTreeMap::new(),
         };
-        if node.status != "unversioned" {
-            let node_info = node_info(&info.root, &node.path).await?;
-            node.revision = node_info.revision;
-            if node.status != "deleted" {
-                node.properties = properties(&info.root, &node.path, false).await?;
-            }
-            if node.status != "added" {
-                node.base_properties = properties(&info.root, &node.path, true).await?;
-            }
+        if let Some(info) = metadata.get(&node.path) {
+            node.revision = info.revision;
+            node.properties = working_properties.remove(&node.path).unwrap_or_default();
+            node.base_properties = base_properties.remove(&node.path).unwrap_or_default();
             if node.properties.get("svn:mergeinfo") != node.base_properties.get("svn:mergeinfo") {
                 return Err("Stash does not capture pending mergeinfo changes".into());
             }
@@ -564,12 +629,15 @@ async fn remove_saved(dir: &Path, manifest: &mut Manifest, roots: &[String]) -> 
         return Err("Working-copy identity changed; snapshot retained".into());
     }
     let fresh = candidates(&info, roots).await?;
-    if fresh.len() != manifest.nodes.len()
-        || fresh.iter().any(|c| {
-            !manifest
-                .nodes
-                .iter()
-                .any(|n| n.path == c.path && n.status == c.status && n.directory == c.directory)
+    if fresh.candidates.len() != manifest.nodes.len()
+        || fresh.candidates.iter().zip(&manifest.nodes).any(|(c, n)| {
+            n.path != c.path
+                || n.status != c.status
+                || n.directory != c.directory
+                || fresh
+                    .metadata
+                    .get(&n.path)
+                    .is_some_and(|meta| meta.revision != n.revision)
         })
     {
         return Err(
@@ -577,6 +645,13 @@ async fn remove_saved(dir: &Path, manifest: &mut Manifest, roots: &[String]) -> 
                 .into(),
         );
     }
+    let working_paths: Vec<_> = manifest
+        .nodes
+        .iter()
+        .filter(|node| node.status != "unversioned" && node.status != "deleted")
+        .map(|node| node.path.clone())
+        .collect();
+    let mut fresh_properties = batch_properties(&info.root, &working_paths, false).await?;
     for node in &manifest.nodes {
         let full = w::safe_child(Path::new(&info.root), &node.path)?;
         if let Some(hash) = &node.working_hash {
@@ -586,7 +661,7 @@ async fn remove_saved(dir: &Path, manifest: &mut Manifest, roots: &[String]) -> 
         }
         if node.status != "unversioned"
             && node.status != "deleted"
-            && properties(&info.root, &node.path, false).await? != node.properties
+            && fresh_properties.remove(&node.path).unwrap_or_default() != node.properties
         {
             return Err(format!("Properties changed during capture: {}", node.path));
         }

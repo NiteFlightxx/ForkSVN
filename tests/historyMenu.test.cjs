@@ -2,7 +2,7 @@ const {test}=require('node:test')
 const assert=require('node:assert/strict')
 const fs=require('node:fs'), vm=require('node:vm'), ts=require('typescript')
 function load(path){const context={exports:{}};vm.runInNewContext(ts.transpileModule(fs.readFileSync(path,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,context);return context.exports}
-const {historyMenu,historyClipboard,comparisonRevisions}=load('src/utils/historyMenu.ts')
+const {historyMenu,historyClipboard,comparisonRevisions,historyWorkingPath}=load('src/utils/historyMenu.ts')
 const base={count:1,busy:false,scoped:false,sameSource:true,canReverse:true,hasWorkspace:true}
 const menu=overrides=>historyMenu({...base,...overrides},key=>key)
 const item=(items,id)=>items.flatMap(i=>i.children||[i]).find(i=>i.id===id)
@@ -45,4 +45,16 @@ test('all five locales supply every menu, eligibility reason and confirmation hi
  const keys=Object.keys(locales['en-US']).sort()
  assert.equal(Object.keys(locales).length,5)
  for(const messages of Object.values(locales)){assert.deepEqual(Object.keys(messages).sort(),keys);for(const text of Object.values(messages))assert.ok(text.length)}
+})
+
+test('path history offers scoped update and decodes the exact local relative path',()=>{
+ const scoped={scoped:true,canUpdatePath:true,sameSource:false}
+ assert.equal(item(menu(scoped),'updatePathRevision').disabled,false)
+ assert.equal(item(menu(scoped),'updateRevision'),undefined)
+ assert.equal(item(menu({...scoped,count:2}),'updatePathRevision'),undefined)
+ assert.equal(historyWorkingPath('file:///repo/dev/A%20B/asset%40v.uasset','file:///repo/dev'),'A B/asset@v.uasset')
+ assert.equal(historyWorkingPath('file:///repo/dev/A%20B/','file:///repo/dev/'),'A B')
+ assert.equal(historyWorkingPath('file:///repo/developer/file','file:///repo/dev'),undefined)
+ assert.equal(historyWorkingPath('file:///repo/dev/%2e%2e/file','file:///repo/dev'),undefined)
+ assert.equal(historyWorkingPath('file:///repo/dev','file:///repo/dev'),undefined)
 })

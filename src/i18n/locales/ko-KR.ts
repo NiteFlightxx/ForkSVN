@@ -323,7 +323,7 @@ export default {
     modified: '수정됨',
     deleted: '삭제됨',
     unversioned: '버전 관리 안 됨',
-    missing: '누락',
+    missing: '로컬에서 삭제됨(SVN 삭제 예약 전)',
     conflicted: '충돌',
     replaced: '교체됨',
     obstructed: '차단됨',

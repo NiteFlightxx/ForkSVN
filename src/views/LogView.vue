@@ -487,7 +487,7 @@ import { historyMergePreview } from '@/api/workflows'
 import FileContextMenu from '@/components/FileContextMenu.vue'
 import HistoryActionDialog from '@/components/HistoryActionDialog.vue'
 import {
-  canCompareRevisions, comparisonRevisions, historyMenu, historyClipboard,
+  canCompareRevisions, comparisonRevisions, historyMenu, historyClipboard, historyWorkingPath,
   type HistoryActionRequest, type RevisionComparisonTarget,
 } from '@/utils/historyMenu'
 import { svnDiff } from '@/api/svn'
@@ -537,6 +537,14 @@ const logSource = computed(() => {
     return route.query.target
   return flow.browsingUrl || workspaceStore.svnInfo?.url || workspaceStore.currentPath || ''
 })
+const scopedTarget = computed(() =>
+  scopedHistory.value &&
+  route.query.target === logSource.value &&
+  route.query.workspace === workspaceStore.currentPath &&
+  route.query.branch === workspaceStore.svnInfo?.url
+    ? historyWorkingPath(logSource.value, workspaceStore.svnInfo?.url || '')
+    : undefined
+)
 const inlineDiff = ref('')
 const historyRowHeight = 26
 const historyViewport = ref<InstanceType<typeof VirtualViewport> | null>(null)
@@ -792,6 +800,7 @@ const contextItems = computed(() =>
       count: contextRows.value.length,
       busy: flow.busy,
       scoped: scopedHistory.value,
+      canUpdatePath: Boolean(scopedTarget.value),
       sameSource: isCurrentLogSource.value,
       canReverse: contextRows.value.every(
         (row) => row.revision <= (workspaceStore.svnInfo?.revision || 0)
@@ -855,11 +864,17 @@ async function runHistoryAction(action: string) {
         'createTag',
         'checkoutRevision',
         'updateRevision',
+        'updatePathRevision',
         'editMessage',
         'exportPatch',
       ].includes(action)
     )
-      historyActionRequest.value = { action, path, source, expectedUrl: expected, entries }
+      historyActionRequest.value = {
+        action, path, source, expectedUrl: expected, entries,
+        updateScope: action === 'updatePathRevision' && scopedTarget.value
+          ? { target: scopedTarget.value, source }
+          : undefined,
+      }
   } catch (e) {
     ElMessage.error(String(e))
   }

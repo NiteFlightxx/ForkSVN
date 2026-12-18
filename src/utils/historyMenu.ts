@@ -1,5 +1,6 @@
 import type { FileMenuItem } from './fileMenu'
 import type { SvnLogEntry } from '@/types'
+import type { SvnUpdateScope } from '@/api/svn'
 export interface HistoryActionRequest {
   action: string
   path: string
@@ -7,15 +8,30 @@ export interface HistoryActionRequest {
   source: string
   entries: SvnLogEntry[]
   revision?: number
+  updateScope?: SvnUpdateScope
 }
 export interface HistoryMenuContext {
   count: number
   busy: boolean
   scoped: boolean
+  canUpdatePath?: boolean
   sameSource: boolean
   canReverse: boolean
   hasWorkspace: boolean
 }
+export function historyWorkingPath(source: string, workspaceUrl: string): string | undefined {
+  if (!workspaceUrl) return
+  const prefix = workspaceUrl.replace(/\/+$/, '') + '/'
+  if (!source.startsWith(prefix)) return
+  try {
+    const segments = source.slice(prefix.length).replace(/\/+$/, '').split('/').map(decodeURIComponent)
+    if (segments.every(part => part && part !== '.' && part !== '..' && !/[\\/:\u0000]/.test(part)))
+      return segments.join('/')
+  } catch {
+    // An invalid repository URL cannot identify a local target.
+  }
+}
+
 export type RevisionComparisonTarget = 'revision' | 'base' | 'working'
 
 export const canCompareRevisions = (count: number) => count === 1 || count === 2
@@ -50,7 +66,9 @@ export function historyMenu(
   const items: FileMenuItem[] = [
     { ...item('createBranch', 'GitBranch', branch), shortcut: 'Ctrl+Shift+B' },
     { ...item('createTag', 'Tag', branch), shortcut: 'Ctrl+Shift+T' },
-    item('updateRevision', 'History', branch || (!sameSource ? 'currentOnly' : ''), true),
+    context.canUpdatePath
+      ? item('updatePathRevision', 'History', single, true)
+      : item('updateRevision', 'History', branch || (!sameSource ? 'currentOnly' : ''), true),
     item('checkoutRevision', 'FolderOpened', branch),
     item(
       'cherryPick',
@@ -84,6 +102,7 @@ export function historyMenu(
     'createBranch',
     'createTag',
     'updateRevision',
+    'updatePathRevision',
     'checkoutRevision',
     'editMessage',
     'compareBase',

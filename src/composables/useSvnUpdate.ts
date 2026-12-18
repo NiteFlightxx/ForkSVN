@@ -1,7 +1,7 @@
 import { computed, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { svnUpdate } from '@/api/svn'
+import { svnUpdate, svnUpdatePath, type SvnUpdateScope } from '@/api/svn'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useWorkflowStore } from '@/stores/workflows'
 import { useWorkspace } from '@/composables/useWorkspace'
@@ -17,6 +17,7 @@ export const svnUpdateFeedback = reactive({
   workspace: '',
   branch: '',
   revision: undefined as number | undefined,
+  scope: undefined as SvnUpdateScope | undefined,
   output: '',
   error: '',
   conflicts: [] as string[],
@@ -66,7 +67,9 @@ export function useSvnUpdate() {
         !workspace.rawStatusList
       )
         return
+      const target = svnUpdateFeedback.scope?.target
       svnUpdateFeedback.conflicts = workspace.rawStatusList
+        .filter((item) => !target || item.path === target || item.path.startsWith(target + '/'))
         .filter((item) => item.status_code === 'conflicted' || item.prop_status === 'conflicted')
         .map((item) => item.path)
       if (!svnUpdateFeedback.conflicts.length) {
@@ -76,10 +79,11 @@ export function useSvnUpdate() {
     }
   )
 
-  async function updateWorkspace(revision?: number) {
+  async function updateWorkspace(revision?: number, scope?: SvnUpdateScope) {
     const path = workspace.currentPath
     const url = workspace.svnInfo?.url || ''
-    if (!path || workspace.isLoading || workflow.busy || updating.value) return
+    if (!path || workspace.isLoading || workflow.busy || updating.value ||
+      (scope && (revision === undefined || !url))) return
     const policy = settings.updatePolicy
     const generation = ++updateGeneration
     const isCurrent = () =>
@@ -105,13 +109,18 @@ export function useSvnUpdate() {
       workspace: path,
       branch: url,
       revision,
+      scope,
       output: '',
       error: '',
       conflicts: [],
       startedAt: Date.now(),
       finishedAt: 0,
     })
-    workspace.updateResidue = null
+    if (!scope) workspace.updateResidue = null
+    else if (workspace.updateResidue?.workspace === path && workspace.updateResidue.branch === url) {
+      workspace.updateResidue.paths = workspace.updateResidue.paths
+        .filter((item) => item !== scope.target && !item.startsWith(scope.target + '/'))
+    }
     const stopOutput = watch(
       () => workflow.commandOutput,
       (output) => {
@@ -121,10 +130,12 @@ export function useSvnUpdate() {
     )
     try {
       const result = await workflow.perform(
-        t('menu.update'),
+        t(scope ? 'historyMenu.updatePathRevision' : 'menu.update'),
         async () => {
           try {
-            return await svnUpdate(path, revision, revision === undefined ? undefined : url, policy)
+            return scope && revision !== undefined
+              ? await svnUpdatePath(path, revision, url, scope, policy)
+              : await svnUpdate(path, revision, revision === undefined ? undefined : url, policy)
           } finally {
             // Do not make a successful SVN command wait for full working-copy
             // verification. The existing list remains visible but marked stale.
@@ -145,7 +156,11 @@ export function useSvnUpdate() {
             : 'completed'
       if (!isCurrent()) return
       if (result.remaining_deleted_paths?.length) {
-        workspace.updateResidue = { workspace: path, branch: url, paths: result.remaining_deleted_paths }
+        const residue = workspace.updateResidue
+        const existing = scope && residue?.workspace === path && residue.branch === url ? residue.paths : []
+        workspace.updateResidue = {
+          workspace: path, branch: url, paths: [...new Set([...existing, ...result.remaining_deleted_paths])],
+        }
       }
       if (svnUpdateFeedback.state === 'failed')
         workspace.setError(svnUpdateFeedback.error || t('updateProgress.failed'))

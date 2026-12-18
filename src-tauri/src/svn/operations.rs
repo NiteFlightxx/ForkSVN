@@ -139,6 +139,15 @@ pub async fn update(
     revision: Option<u64>,
     policy: UpdatePolicy,
 ) -> Result<String, SvnError> {
+    update_at(path, revision, policy, None).await
+}
+
+pub(crate) async fn update_at(
+    path: &str,
+    revision: Option<u64>,
+    policy: UpdatePolicy,
+    target: Option<&str>,
+) -> Result<String, SvnError> {
     let accept = if policy.recommended {
         "recommended"
     } else {
@@ -155,6 +164,13 @@ pub async fn update(
     if let Some(rev) = revision {
         args.push("-r".to_string());
         args.push(rev.to_string());
+    }
+    if let Some(target) = target {
+        args.extend([
+            "--ignore-externals".into(),
+            "--".into(),
+            crate::workflows::target(target),
+        ]);
     }
     let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let result = execute_svn(&args_refs, Some(path)).await;

@@ -119,6 +119,7 @@
             class="tree-status"
             :class="statusClass(row.node.entry)"
             :title="statusLabel(row.node.entry)"
+            :aria-label="statusLabel(row.node.entry)"
             >{{ statusCode(row.node.entry) }}</span
           >
           <span v-if="row.node.children.length" class="tree-count">{{
@@ -418,18 +419,18 @@ function toggleSelected() {
     }
   })
 }
-const statusCode = (entry: SvnStatus) =>
-  entry.prop_status === 'modified' && ['normal', 'none'].includes(entry.status_code)
-    ? 'M'
-    : {
-        modified: 'M',
-        added: 'A',
-        deleted: 'D',
-        replaced: 'R',
-        unversioned: '?',
-        missing: '!',
-        conflicted: 'C',
-      }[entry.status_code] || '•'
+const statusCode = (entry: SvnStatus) => {
+  if (entry.prop_status === 'conflicted') return 'C'
+  if (['missing', 'deleted'].includes(entry.status_code)) return t('status.deleted')
+  if (entry.prop_status === 'modified' && ['normal', 'none'].includes(entry.status_code)) return 'M'
+  return {
+    modified: 'M',
+    added: 'A',
+    replaced: 'R',
+    unversioned: '?',
+    conflicted: 'C',
+  }[entry.status_code] || '•'
+}
 const statusClass = (entry: SvnStatus) =>
   getStatusClass(
     entry.prop_status === 'conflicted'
@@ -683,6 +684,10 @@ defineExpose({ clearSelection })
 .status-unversioned {
   --status-bg: var(--app-color-status-unversioned-bg);
   --status-text: var(--app-color-status-unversioned-text);
+}
+.status-deleted,
+.status-missing {
+  padding-inline: 5px;
 }
 .status-deleted,
 .status-missing,

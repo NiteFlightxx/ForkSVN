@@ -523,3 +523,20 @@ test('a subworkspace under Binaries hides relative rows, and directories above t
   assert.equal(h.hiddenUnstagedBinariesCount.value, 0)
   h.stop()
 })
+
+test('missing tracked files expose explicit SVN deletion without staging or a dialog', async () => {
+  const h = harness()
+  h.file.entry.status_code = 'missing'
+  h.details.exists = false
+  await h.openFileContextMenu(pointer, h.file, false)
+  assert.equal(svnActions(h).find(item => item.id === 'svn-file-markDeleted').label, 'workspace.markDeleted')
+  assert.equal(svnActions(h).some(item => item.id === 'svn-file-delete'), false)
+  assert.deepEqual(h.calls, [])
+  await h.runContextAction('svn-file-markDeleted')
+  assert.equal(h.fileTool.value, null)
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [
+    ['svn', '/wc', 'file:///repo/dev', { kind: 'markDeleted', target: 'Content/A.txt' }],
+    ['refresh'],
+  ])
+  h.stop()
+})

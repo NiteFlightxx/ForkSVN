@@ -321,9 +321,9 @@ export default {
   status: {
     added: '追加',
     modified: '変更',
-    deleted: '削除',
+    deleted: '削除済み',
     unversioned: 'バージョン管理外',
-    missing: '欠落',
+    missing: 'ローカルで削除済み（SVN の削除予定には未登録）',
     conflicted: '競合',
     replaced: '置換',
     obstructed: '妨害',

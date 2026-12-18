@@ -12,7 +12,7 @@ import type {
 } from '@/types'
 
 export type SvnWorkspaceAction =
-  | { kind: 'info' | 'properties' | 'remoteStatus' | 'add' | 'delete' | 'mkdir' | 'unlock' | 'removeChangelist'; target: string }
+  | { kind: 'info' | 'properties' | 'remoteStatus' | 'add' | 'delete' | 'markDeleted' | 'mkdir' | 'unlock' | 'removeChangelist'; target: string }
   | { kind: 'copy' | 'move'; target: string; destination: string }
   | { kind: 'lock'; target: string; message: string }
   | { kind: 'setProperty'; target: string; name: string; value: string }
@@ -55,6 +55,21 @@ export interface SvnUpdatePolicy {
 
 export async function svnUpdate(path: string, revision?: number, expectedUrl?: string, policy?: SvnUpdatePolicy): Promise<CommandResult> {
   return invoke<CommandResult>('svn_update', { path, revision, expectedUrl, policy })
+}
+
+export interface SvnUpdateScope {
+  target: string
+  source: string
+}
+
+export function svnUpdatePath(
+  path: string,
+  revision: number,
+  expectedUrl: string,
+  scope: SvnUpdateScope,
+  policy: SvnUpdatePolicy,
+): Promise<CommandResult> {
+  return invoke<CommandResult>('svn_update_path', { path, revision, expectedUrl, scope, policy })
 }
 
 export async function svnCommit(

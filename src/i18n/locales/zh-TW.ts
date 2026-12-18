@@ -318,9 +318,9 @@ export default {
   status: {
     added: '新增',
     modified: '修改',
-    deleted: '刪除',
+    deleted: '已刪除',
     unversioned: '未版本控制',
-    missing: '缺失',
+    missing: '已刪除（本機檔案已移除，尚未標記為 SVN 刪除）',
     conflicted: '衝突',
     replaced: '替換',
     obstructed: '阻塞',

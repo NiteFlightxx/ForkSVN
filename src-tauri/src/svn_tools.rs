@@ -24,6 +24,9 @@ pub(crate) enum Action {
     Delete {
         target: String,
     },
+    MarkDeleted {
+        target: String,
+    },
     Copy {
         target: String,
         destination: String,
@@ -96,9 +99,10 @@ impl Action {
 
     fn status_targets(&self) -> Vec<String> {
         match self {
-            Self::Add { target } | Self::Delete { target } | Self::Mkdir { target } => {
-                vec![target.clone()]
-            }
+            Self::Add { target }
+            | Self::Delete { target }
+            | Self::MarkDeleted { target }
+            | Self::Mkdir { target } => vec![target.clone()],
             Self::Copy { destination, .. } => vec![destination.clone()],
             Self::Move {
                 target,
@@ -115,6 +119,7 @@ impl Action {
             | Self::RemoteStatus { target }
             | Self::Add { target }
             | Self::Delete { target }
+            | Self::MarkDeleted { target }
             | Self::Copy { target, .. }
             | Self::Move { target, .. }
             | Self::Mkdir { target }
@@ -233,6 +238,7 @@ async fn run_action(path: &str, expected_url: &str, action: Action) -> w::Result
                 &action,
                 Action::Add { .. }
                     | Action::Delete { .. }
+                    | Action::MarkDeleted { .. }
                     | Action::Move { .. }
                     | Action::Copy { .. }
                     | Action::Mkdir { .. }
@@ -306,6 +312,35 @@ async fn execute(
             .map_err(|error| error.to_string()),
         Action::Delete { target } => {
             w::run(path, &["delete", "--keep-local", "--", &w::target(&target)]).await
+        }
+        Action::MarkDeleted { target } => {
+            let argument = w::target(&target);
+            let status = w::run(
+                path,
+                &[
+                    "status",
+                    "--xml",
+                    "--depth",
+                    "empty",
+                    "--ignore-externals",
+                    "--",
+                    &argument,
+                ],
+            )
+            .await?;
+            let entries = svn::parse_status_xml(&status).map_err(|error| error.to_string())?;
+            if !entries.iter().any(|entry| {
+                entry.path == target
+                    && entry.status_code == "missing"
+                    && entry.prop_status != "conflicted"
+                    && !entry.switched
+            }) {
+                return Err(
+                    "The path is no longer a missing SVN item. Refresh and review it again.".into(),
+                );
+            }
+            require_absent(&w::safe_child(workspace, &target)?)?;
+            w::run(path, &["delete", "--keep-local", "--", &argument]).await
         }
         Action::Mkdir { target } => {
             let full = w::safe_child(workspace, &target)?;

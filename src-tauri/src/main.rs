@@ -651,16 +651,79 @@ async fn svn_update(
     expected_url: Option<String>,
     policy: Option<svn::UpdatePolicy>,
 ) -> Result<CommandResult, String> {
+    run_svn_update(path, revision, expected_url, policy, None).await
+}
+
+#[derive(serde::Deserialize)]
+struct UpdateScope {
+    target: String,
+    source: String,
+}
+
+#[tauri::command]
+async fn svn_update_path(
+    path: String,
+    revision: u64,
+    expected_url: String,
+    scope: UpdateScope,
+    policy: Option<svn::UpdatePolicy>,
+) -> Result<CommandResult, String> {
+    run_svn_update(
+        path,
+        Some(revision),
+        Some(expected_url),
+        policy,
+        Some(scope),
+    )
+    .await
+}
+
+async fn run_svn_update(
+    path: String,
+    revision: Option<u64>,
+    expected_url: Option<String>,
+    policy: Option<svn::UpdatePolicy>,
+    scope: Option<UpdateScope>,
+) -> Result<CommandResult, String> {
     let started = std::time::Instant::now();
-    let _writer = workflows::acquire(&path).await?;
+    let identity = workflows::identity(&path).await?;
+    let _writer = workflows::acquire_identity(&identity)?;
     if let Some(expected) = expected_url {
         if svn::info(&path).await.map_err(|e| e.to_string())?.url != expected {
             return Err("Working-copy source changed; review the revision again".into());
         }
     }
+    if let Some(scope) = &scope {
+        if scope.target == "." {
+            return Err("Select a file or folder inside the working copy".into());
+        }
+        workflows::safe_child(Path::new(&path), &scope.target)?;
+        let xml = workflows::run(
+            &path,
+            &["info", "--xml", "--", &workflows::target(&scope.target)],
+        )
+        .await?;
+        let owner = workflows::field(&xml, "wcroot-abspath");
+        let canonical_root = std::fs::canonicalize(&identity.root).map_err(|e| e.to_string())?;
+        if owner.is_empty()
+            || std::fs::canonicalize(&owner).map_err(|e| e.to_string())? != canonical_root
+        {
+            return Err(format!("External or nested working copy: {}", scope.target));
+        }
+        let info = svn::parse_info_xml(&xml).map_err(|e| e.to_string())?;
+        if info.url != scope.source || !matches!(info.node_kind.as_str(), "file" | "dir") {
+            return Err("Working-copy path changed; reopen the item history".into());
+        }
+    }
     let check_ms = started.elapsed().as_secs_f64() * 1000.;
+    workflows::progress("update-command", &path, 0, 0);
     let started = std::time::Instant::now();
-    let result = svn::update(&path, revision, policy.unwrap_or_default()).await;
+    let policy = policy.unwrap_or_default();
+    let result = if let Some(scope) = &scope {
+        svn::update_at(&path, revision, policy, Some(&scope.target)).await
+    } else {
+        svn::update(&path, revision, policy).await
+    };
     let update_ms = started.elapsed().as_secs_f64() * 1000.;
     // A failed update can already have changed files. Never let an older cached
     // inventory satisfy a later poll, and do not wait for its scan mutex here.
@@ -1137,6 +1200,7 @@ fn main() {
             launch_workspace_path,
             svn_checkout,
             svn_update,
+            svn_update_path,
             history_actions::history_copy,
             history_actions::history_directory_head,
             history_actions::history_checkout,

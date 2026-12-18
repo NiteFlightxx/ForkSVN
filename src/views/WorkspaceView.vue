@@ -599,7 +599,7 @@ const statusLabels = {
   modified: 'workspace.statusChanged',
   added: 'workspace.statusUnversioned',
   conflicted: 'status.conflicted',
-  missing: 'status.missing',
+  deleted: 'status.deleted',
 } as const
 const filter = ref<keyof typeof statusLabels>('all')
 const fileQuery = ref('')
@@ -678,7 +678,7 @@ const fileContextMenu = reactive({
 })
 type FileToolKind =
   | 'info' | 'properties' | 'remoteStatus' | 'export'
-  | 'add' | 'delete' | 'move' | 'copy' | 'lock' | 'unlock'
+  | 'add' | 'delete' | 'markDeleted' | 'move' | 'copy' | 'lock' | 'unlock'
   | 'setProperty' | 'deleteProperty' | 'changelist' | 'removeChangelist'
 
 interface FileToolRequest {
@@ -762,7 +762,8 @@ const contextItems = computed<FileMenuItem[]>(() => {
   const fileItem = localItem && details.kind === 'file'
   const tool = (kind: FileToolKind, enabled: boolean, icon: string): FileMenuItem => ({
     id: 'svn-file-' + kind,
-    label: t(kind === 'export' ? 'svnTools.exportWorking' : 'svnTools.' + kind),
+    label: t(kind === 'export' ? 'svnTools.exportWorking' :
+      kind === 'markDeleted' ? 'workspace.markDeleted' : 'svnTools.' + kind),
     disabled: !enabled,
     icon,
     title: enabled ? undefined : blockedReason,
@@ -842,6 +843,9 @@ const contextItems = computed<FileMenuItem[]>(() => {
     },
     ...(showTools && present && file?.status_code === 'unversioned'
       ? [tool('add', writable, 'Plus')]
+      : []),
+    ...(!fileContextMenu.multiple && fileContextMenu.path !== '.' && file?.status_code === 'missing' && !file.switched
+      ? [tool('markDeleted', writable, 'Delete')]
       : []),
     ...(localItem ? [tool('move', writable, 'Edit')] : []),
     ...(extraTools.length
@@ -977,20 +981,20 @@ const unstagedTotal = computed(() =>
 const statusFilters = {
   all: () => true,
   modified: (file: SvnStatus) =>
-    ['modified', 'added', 'deleted', 'replaced'].includes(file.status_code) ||
+    ['modified', 'added', 'deleted', 'missing', 'replaced'].includes(file.status_code) ||
     file.prop_status === 'modified',
   added: (file: SvnStatus) => file.status_code === 'unversioned',
   conflicted: (file: SvnStatus) =>
     file.status_code === 'conflicted' || file.prop_status === 'conflicted',
-  missing: (file: SvnStatus) => file.status_code === 'missing',
+  deleted: (file: SvnStatus) => ['deleted', 'missing'].includes(file.status_code),
 }
 const visibleStatusCounts = computed(() => {
-  const counts = { all: visibleStatus.value.length, modified: 0, added: 0, conflicted: 0, missing: 0 }
+  const counts = { all: visibleStatus.value.length, modified: 0, added: 0, conflicted: 0, deleted: 0 }
   for (const file of visibleStatus.value) {
     if (statusFilters.modified(file)) counts.modified++
     if (statusFilters.added(file)) counts.added++
     if (statusFilters.conflicted(file)) counts.conflicted++
-    if (statusFilters.missing(file)) counts.missing++
+    if (statusFilters.deleted(file)) counts.deleted++
   }
   return counts
 })
@@ -1291,7 +1295,8 @@ async function executeFileTool(request: FileToolRequest) {
   }
 
   const action = fileToolAction(request)
-  const title = t(action.kind === 'export' ? 'svnTools.exportWorking' : 'svnTools.' + action.kind)
+  const title = t(action.kind === 'export' ? 'svnTools.exportWorking' :
+    action.kind === 'markDeleted' ? 'workspace.markDeleted' : 'svnTools.' + action.kind)
   const run = () => svnWorkspaceAction(request.workspace, request.branch, action)
   request.busy = true
   request.error = ''
@@ -1355,7 +1360,7 @@ async function startFileTool(
     await executeFileTool(request)
     return
   }
-  if ((kind === 'add' && (addImmediately || !request.directory)) || kind === 'removeChangelist') {
+  if ((kind === 'add' && (addImmediately || !request.directory)) || kind === 'markDeleted' || kind === 'removeChangelist') {
     await executeFileTool(request)
     return
   }

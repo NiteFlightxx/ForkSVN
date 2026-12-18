@@ -364,3 +364,17 @@ test('multi-revision cherry-pick passes an exact sparse set, and BASE/working co
  assert.equal(h.comparison.value.target,'working')
  h.stop()
 })
+
+test('updating from scoped history carries the selected relative path into confirmation', async () => {
+  const h = harness(() => [entries[0]])
+  h.store.svnInfo = { url: 'file:///repo/dev' }
+  h.route.query = { target: 'file:///repo/dev/Content/My%20Folder', workspace: '/wc', branch: 'file:///repo/dev' }
+  await h.reloadLogs(true, true)
+  h.handleRowClick(entries[0])
+  await h.runHistoryAction('updatePathRevision')
+  const request = h.historyActionRequest.value
+  assert.equal(request.updateScope.target, 'Content/My Folder')
+  assert.equal(request.updateScope.source, h.route.query.target)
+  assert.equal(request.entries[0].revision, entries[0].revision)
+  h.stop()
+})

@@ -44,10 +44,11 @@ try {
       const state = pair[1]
       if (typeof state.browsingUrl !== 'string' || !state.query || typeof state.query !== 'object')
         continue
+      if (state.workspace?.filter === 'missing') state.workspace.filter = 'deleted'
       if (
         state.workspace &&
         (typeof state.workspace.query !== 'string' ||
-          !['all', 'modified', 'added', 'conflicted', 'missing'].includes(state.workspace.filter) ||
+          !['all', 'modified', 'added', 'conflicted', 'deleted'].includes(state.workspace.filter) ||
           !Array.isArray(state.workspace.scroll) ||
           !state.workspace.scroll.every(
             (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0

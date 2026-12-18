@@ -506,7 +506,7 @@ function reviewUpdateConflicts() {
 }
 function retryUpdate() {
   if (!canResumeUpdate.value || svnUpdateFeedback.state !== 'failed') return
-  void updateWorkspace(svnUpdateFeedback.revision)
+  void updateWorkspace(svnUpdateFeedback.revision, svnUpdateFeedback.scope)
 }
 async function submitCleanupRequest() {
   const request = cleanupRequest.value

@@ -10,7 +10,7 @@
     <p class="revision-set">
       <strong>{{ revisions.map((r) => 'r' + r).join(', ') }}</strong>
     </p>
-    <code class="source">{{ request.source }}</code>
+    <code class="source">{{ request.updateScope?.target || request.source }}</code>
     <p>{{ $t('historyMenu.' + hint) }}</p>
     <el-form label-position="top" :disabled="loading">
       <el-form-item v-if="needsDestination" :label="$t('historyMenu.destination')" required>
@@ -91,7 +91,9 @@ const hint = computed(() =>
         ? 'patchHint'
         : props.request.action === 'updateRevision'
           ? 'updateHint'
-          : 'checkoutHint'
+          : props.request.action === 'updatePathRevision'
+            ? 'updatePathHint'
+            : 'checkoutHint'
 )
 function close() {
   if (!loading.value) emit('close')
@@ -107,8 +109,9 @@ async function execute() {
   const r = props.request,
     revision = revisions[0]
   try {
-    if (r.action === 'updateRevision') {
-      const result = await updateWorkspace(revision)
+    if (r.action === 'updateRevision' || r.action === 'updatePathRevision') {
+      if (r.action === 'updatePathRevision' && !r.updateScope) return
+      const result = await updateWorkspace(revision, r.updateScope)
       if (!result?.success) {
         error.value = workspace.error || t('common.error')
         return

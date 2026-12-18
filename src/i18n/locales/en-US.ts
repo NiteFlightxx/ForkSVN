@@ -322,7 +322,7 @@ export default {
     modified: 'Modified',
     deleted: 'Deleted',
     unversioned: 'Unversioned',
-    missing: 'Missing',
+    missing: 'Deleted locally (not scheduled in SVN)',
     conflicted: 'Conflicted',
     replaced: 'Replaced',
     obstructed: 'Obstructed',

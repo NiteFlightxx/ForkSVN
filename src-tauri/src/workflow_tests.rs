@@ -275,6 +275,63 @@ fn svn_tools_schedule_local_operations_and_respect_working_copy_boundaries() {
 }
 
 #[test]
+fn mark_locally_deleted_items_schedules_only_missing_targets() {
+    use crate::svn_tools::{svn_workspace_action, Action};
+    let f = Fixture::new();
+    f.seed_directory();
+    let root = f.root();
+    fs::remove_file(root.join("delete.txt")).unwrap();
+    fs::remove_file(root.join("text.txt")).unwrap();
+    fs::write(root.join("text.txt"), "Restored before action").unwrap();
+    fs::remove_file(root.join("folder/a.txt")).unwrap();
+    fs::remove_file(root.join("folder/b.uasset")).unwrap();
+    fs::remove_file(root.join("folder/hidden.txt")).unwrap();
+    fs::remove_dir(root.join("folder")).unwrap();
+
+    let branch = format!("{}/dev", f.url);
+    runtime().block_on(async {
+        let revision = w::remote(&f.dev, &branch).await.unwrap().0.revision;
+        let mark = |target: &str| {
+            svn_workspace_action(
+                f.dev.clone(),
+                branch.clone(),
+                Action::MarkDeleted {
+                    target: target.into(),
+                },
+            )
+        };
+        assert!(mark("text.txt").await.is_err());
+        assert_eq!(
+            fs::read(root.join("text.txt")).unwrap(),
+            b"Restored before action"
+        );
+        for target in ["delete.txt", "folder"] {
+            let patch = mark(target).await.unwrap().status.unwrap();
+            assert_eq!(patch.subtrees, [target]);
+            assert!(patch
+                .entries
+                .iter()
+                .any(|entry| entry.path == target && entry.status_code == "deleted"));
+            assert!(patch
+                .entries
+                .iter()
+                .all(|entry| entry.status_code == "deleted"));
+        }
+        assert_eq!(
+            w::remote(&f.dev, &branch).await.unwrap().0.revision,
+            revision
+        );
+        let status = crate::svn::status(&f.dev).await.unwrap();
+        assert!(status
+            .iter()
+            .any(|entry| entry.path == "folder/a.txt" && entry.status_code == "deleted"));
+        assert!(status
+            .iter()
+            .any(|entry| entry.path == "text.txt" && entry.status_code == "modified"));
+    });
+}
+
+#[test]
 fn workspace_actions_refresh_only_affected_paths_and_keep_inherited_mime_rules() {
     use crate::svn_tools::{svn_workspace_action, Action};
     let f = Fixture::new();
@@ -1884,6 +1941,75 @@ fn switch_policy_does_not_relax_the_clean_tree_requirement_for_cherry_pick() {
         );
     });
 }
+#[test]
+fn stash_preview_batches_metadata_and_deduplicates_overlapping_selections() {
+    let f = Fixture::new();
+    let root = f.root();
+    let dir = root.join("stash-batch");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<_> = (0..48)
+        .map(|index| format!("stash-batch/asset @ {index}.txt"))
+        .collect();
+    for file in &files {
+        fs::write(root.join(file), "pristine contents").unwrap();
+    }
+    f.svn(Some(&f.dev), &["add", "stash-batch"]);
+    f.svn(Some(&f.dev), &["commit", "-m", "seed scoped stash paths"]);
+    for file in &files {
+        fs::write(root.join(file), "preserve the local bytes").unwrap();
+    }
+    let mut selected = files.clone();
+    selected.push("stash-batch".into());
+    crate::svn::capture_commands(&f.dev);
+    let rows = runtime()
+        .block_on(stash::asset_stash_candidates(f.dev.clone(), selected))
+        .unwrap();
+    let commands = crate::svn::take_commands(&f.dev);
+    assert_eq!(rows.len(), files.len());
+    assert!(rows
+        .iter()
+        .all(|row| row.status == "modified" && !row.directory));
+    assert_eq!(
+        commands.iter().filter(|args| args[0] == "status").count(),
+        1
+    );
+    // Root identity, ownership of the selected directory, and one batched info.
+    assert_eq!(
+        commands.iter().filter(|args| args[0] == "info").count(),
+        3,
+        "{commands:?}"
+    );
+    assert!(commands
+        .iter()
+        .any(|args| args[0] == "info" && args.len() == 3 + files.len()));
+    assert_eq!(
+        fs::read(root.join(&files[0])).unwrap(),
+        b"preserve the local bytes"
+    );
+
+    let new_files: Vec<_> = (0..48)
+        .map(|index| format!("stash-batch/new asset @ {index}.txt"))
+        .collect();
+    for file in &new_files {
+        fs::write(root.join(file), "new local asset").unwrap();
+    }
+    crate::svn::capture_commands(&f.dev);
+    let rows = runtime()
+        .block_on(stash::asset_stash_candidates(f.dev.clone(), new_files))
+        .unwrap();
+    let commands = crate::svn::take_commands(&f.dev);
+    assert_eq!(rows.len(), 48);
+    assert!(rows.iter().all(|row| row.status == "unversioned"));
+    assert_eq!(
+        commands
+            .iter()
+            .map(|args| args[0].as_str())
+            .collect::<Vec<_>>(),
+        ["info", "status", "info"],
+        "one ownership check for the shared parent"
+    );
+}
+
 #[test]
 fn binary_stash_round_trip_preserves_large_files_properties_and_schedules() {
     let f = Fixture::new();
@@ -4469,6 +4595,132 @@ fn native_update_failure_invalidates_cached_status_without_a_foreground_scan() {
         commands.iter().any(|a| a[0] == "status"),
         "the invalidated baseline must not be reused: {commands:?}"
     );
+}
+
+#[test]
+fn history_updates_one_file_or_folder_without_updating_siblings() {
+    let f = Fixture::new();
+    f.seed_directory();
+    let root = f.root();
+    let url = format!("{}/dev", f.url);
+    let file = "file@name.uasset";
+    fs::write(root.join(file), [1, 0, 255, 7]).unwrap();
+    f.svn(Some(&f.dev), &["add", "--", &w::target(file)]);
+    f.svn(Some(&f.dev), &["commit", "-m", "seed additional binary"]);
+    f.svn(Some(&f.dev), &["update"]);
+    let old_revision = f
+        .svn(Some(&f.dev), &["info", "--show-item", "revision"])
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+    fs::write(root.join(file), [2, 0, 255, 11]).unwrap();
+    fs::write(root.join("folder/a.txt"), "new subtree contents").unwrap();
+    fs::write(root.join("text.txt"), "new sibling version").unwrap();
+    f.svn(
+        Some(&f.dev),
+        &["commit", "-m", "change selected items and sibling"],
+    );
+    f.svn(Some(&f.dev), &["update"]);
+    let head = f.svn(Some(&f.dev), &["info", "--show-item", "revision"]);
+    fs::write(root.join("text.txt"), "unsaved sibling edit").unwrap();
+    let file_url = f.svn(
+        Some(&f.dev),
+        &["info", "--show-item", "url", &w::target(file)],
+    );
+    let scope = |target: &str, source: &str| crate::UpdateScope {
+        target: target.into(),
+        source: source.trim().into(),
+    };
+    let update =
+        |scope| crate::svn_update_path(f.dev.clone(), old_revision, url.clone(), scope, None);
+
+    runtime().block_on(async {
+        assert!(update(scope(".", &url)).await.is_err());
+        assert!(update(scope(file, &format!("{url}/text.txt")))
+            .await
+            .is_err());
+        assert!(update(scope("../publish", &format!("{}/publish", f.url)))
+            .await
+            .is_err());
+        assert_eq!(fs::read(root.join(file)).unwrap(), [2, 0, 255, 11]);
+
+        crate::svn::capture_commands(&f.dev);
+        let result = update(scope(file, &file_url)).await.unwrap();
+        let commands = crate::svn::take_commands(&f.dev);
+        assert_eq!(
+            commands
+                .iter()
+                .map(|args| args[0].as_str())
+                .collect::<Vec<_>>(),
+            ["info", "info", "info", "update"],
+            "verify the working-copy source under the writer lock and query the selected path once"
+        );
+        assert!(result.success);
+        assert!(result.conflicts.is_empty());
+        assert_eq!(fs::read(root.join(file)).unwrap(), [1, 0, 255, 7]);
+        assert_eq!(
+            fs::read(root.join("folder/a.txt")).unwrap(),
+            b"new subtree contents"
+        );
+        assert_eq!(
+            f.svn(
+                Some(&f.dev),
+                &["info", "--show-item", "revision", &w::target(file)]
+            )
+            .trim(),
+            old_revision.to_string()
+        );
+
+        fs::write(
+            root.join("folder/hidden.txt"),
+            "preserve local modification in target folder",
+        )
+        .unwrap();
+        let result = update(scope("folder", &format!("{url}/folder")))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert!(result.conflicts.is_empty());
+        assert_eq!(fs::read(root.join("folder/a.txt")).unwrap(), b"original-a");
+        let subdirectory = root.join("folder").to_string_lossy().into_owned();
+        let subdirectory_url = format!("{url}/folder");
+        assert!(
+            crate::svn_update_path(
+                subdirectory,
+                old_revision,
+                subdirectory_url.clone(),
+                scope("a.txt", &format!("{subdirectory_url}/a.txt")),
+                None,
+            )
+            .await
+            .unwrap()
+            .success
+        );
+        assert_eq!(
+            fs::read(root.join("folder/hidden.txt")).unwrap(),
+            b"preserve local modification in target folder"
+        );
+        assert_eq!(
+            fs::read(root.join("text.txt")).unwrap(),
+            b"unsaved sibling edit"
+        );
+        assert_eq!(
+            f.svn(
+                Some(&f.dev),
+                &["info", "--show-item", "revision", "text.txt"]
+            ),
+            head
+        );
+        assert_eq!(
+            w::remote(&f.dev, &url)
+                .await
+                .unwrap()
+                .0
+                .revision
+                .to_string(),
+            head.trim()
+        );
+    });
 }
 
 #[test]
